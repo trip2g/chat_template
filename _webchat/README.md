@@ -35,7 +35,9 @@ markup, styles and a plain script, no build step. Edit it in place and sync.
 | Which part this page is (`webchat_part` in the note: `sessions`, `chat`, `files`; none is the whole page) | `PART`, and the `.app[data-part=…]` styles |
 | Which chat is open (`#session=<id>`, the latest when none) | `openFromHash`, `hashSession`, `sessionHash` |
 | A ```` ```view ```` block in an answer, hidden and handed to the outer page | `withoutViews`, `viewsIn`, `postViews` |
-| The open frames sent with a message | `viewState`, `cleanFrames` |
+| The open frames and the page's note sent with a message | `viewState`, `cleanFrames`, `cleanPage` |
+| The chat switcher in the chat part's header | `renderSwitchList`, `setSwitchOpen` |
+| Telling the page around the chat which chat is open and whether it is answering | `tellSession`; the chat list follows it in `followHost` |
 
 ## How it talks to the server
 
@@ -81,17 +83,24 @@ An evicted file is "no longer available".
 
 ## Pages made of frames
 
-`_layouts/view.html` draws a note's `view:` frontmatter: `split`, `frame`, `tabs`,
-`message` and `responsive` nodes (see the template's README for every field and an
-example). `webchat/sessions.md`, `webchat/chat.md` and `webchat/files.md` are the
-three parts of the chat as pages of their own, to put into frames. A frame's
+`_layouts/view.html` draws the first ```` ```view ```` block in its note: a JSON
+tree of `split`, `frame`, `sessions`, `tabs`, `message` and `responsive` nodes
+(see the template's README for every field and an example). The block is the
+page's one layout, the same for everyone who opens it. `webchat/sessions.md`,
+`webchat/chat.md` and `webchat/files.md` are the three parts of the chat as pages
+of their own, to put into frames; a `sessions` node is the chat list's frame. A frame's
 `src` must be a path on this site, not under a `_` folder, `admin`, `oauth2`,
 `api` or `graphql`, with no `%` and no query; the iframe's `name` is the frame's name. Frames are
 sandboxed, so a link in one frame cannot open a page in another: use a
 ```` ```view ```` open command for that. Only the frame named `chat` may change
 the layout.
 
-To change what the person sees, end an answer with
+- **Asked to change how the page looks**, edit the ```` ```view ```` block in the
+  page's note and save the note. Pull the note from the site first (`--two-way`
+  sync): a person dragging a divider writes the new sizes into the block, if they
+  are the site admin; anyone else keeps them in their browser only. When your
+  answer ends, the page reads its note again and draws what you saved.
+- **To show a page in a frame right now**, end an answer with
 
 ````
 ```view
@@ -99,16 +108,20 @@ To change what the person sees, end an answer with
 ```
 ````
 
-or with a whole tree in place of the `open` command. Each message tells you the
-frames that are open, as `name=path` pairs; read the titles from the notes at
+  That changes what this visitor sees until the tab reloads, and nothing in the
+  note. A whole tree in place of the `open` command does the same for the whole
+  layout.
+
+Each message from a page made of frames tells you the frames that are open, as
+`name=path` pairs, and the note the page is; read the titles from the notes at
 those paths, never from the page.
 
 ## Rules that keep the page working
 
 - **Jet parses the whole layout**, the script too. Never write two opening
   curly braces in a row, or an opening curly brace followed by a star,
-  anywhere in the file except the Jet calls already there (four in
-  `webchat.html`, two in `view.html`). The page
+  anywhere in the file except the Jet calls already there (three in
+  `webchat.html`, seven in `view.html`). The page
   stops rendering otherwise. Use `{ a: 1 }` with spaces if you build objects.
 - **Never put text from a message, a file or a file name into `innerHTML`.**
   Use `el(...)` or `textContent`. The page runs with the visitor's session:

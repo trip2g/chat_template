@@ -29,7 +29,7 @@ function stream(events) {
   return { ok: true, status: 200, redirected: false, headers: { get: () => 'text/event-stream' }, body }
 }
 
-function fakeParent(window, frames) {
+function fakeParent(window, frames, pageNote) {
   const sent = []
   const parent = {
     location: { origin: ORIGIN, pathname: '/projects/site' },
@@ -38,7 +38,7 @@ function fakeParent(window, frames) {
       if (data.type === 'webchat-view-state-request' && frames) {
         setTimeout(() => {
           const event = new window.Event('message')
-          Object.assign(event, { data: { type: 'webchat-view-state', id: data.id, frames }, origin: ORIGIN, source: parent })
+          Object.assign(event, { data: { type: 'webchat-view-state', id: data.id, frames, page: pageNote }, origin: ORIGIN, source: parent })
           window.dispatchEvent(event)
         }, 5)
       }
@@ -47,7 +47,10 @@ function fakeParent(window, frames) {
   return { parent, sent }
 }
 
-async function mount({ part = 'chat', hash = '', framed = false, frames = null, reply = 'done', history = [], signedOut = false } = {}) {
+const SESSIONS = [{ id: 'latest', title: 'Latest', source: 'api_server' }, { id: 'older', title: 'Older', source: 'api_server' }]
+
+async function mount({ part = 'chat', hash = '', framed = false, frames = null, page: pageNote, reply = 'done', history = [], signedOut = false, sessions = SESSIONS } = {}) {
+  const created = []
   const posts = []
   let host = null
   const dom = new JSDOM(page(part), {
@@ -59,14 +62,18 @@ async function mount({ part = 'chat', hash = '', framed = false, frames = null, 
       window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
       window.TextDecoderStream = globalThis.TextDecoderStream
       if (framed) {
-        host = fakeParent(window, frames)
+        host = fakeParent(window, frames, pageNote)
         Object.defineProperty(window, 'parent', { configurable: true, value: host.parent })
       }
       window.fetch = async (url, options = {}) => {
         const route = String(url).replace(PREFIX, '')
         if (route.startsWith('/static/manifest.json')) return json({}, 404)
         if (signedOut && route.startsWith('/api/')) return json({}, 401)
-        if (route.startsWith('/api/sessions?')) return json({ data: [{ id: 'latest', title: 'Latest', source: 'api_server' }, { id: 'older', title: 'Older', source: 'api_server' }] })
+        if (route.startsWith('/api/sessions?')) return json({ data: sessions })
+        if (route === '/api/sessions' && options.method === 'POST') {
+          created.push('fresh')
+          return json({ session: { id: 'fresh' } })
+        }
         if (/\/api\/sessions\/[^/]+\/messages/.test(route)) return json({ data: history })
         if (/\/chat\/stream$/.test(route)) {
           posts.push(JSON.parse(options.body))
@@ -79,7 +86,7 @@ async function mount({ part = 'chat', hash = '', framed = false, frames = null, 
     },
   })
   await new Promise((r) => setTimeout(r, 300))
-  return { dom, window: dom.window, document: dom.window.document, posts, host }
+  return { dom, window: dom.window, document: dom.window.document, posts, host, created }
 }
 
 async function send(window, text) {
@@ -202,4 +209,147 @@ test('inside a layout, a chat in the list asks the page around it to open it in 
   const asks = host.sent.filter((m) => m.data.type === 'webchat-open-session')
   assert.equal(asks.length, 1)
   assert.equal(asks[0].data.id, 'latest')
+})
+
+function fromParent(window, host, data) {
+  const event = new window.Event('message')
+  Object.assign(event, { data, origin: ORIGIN, source: host.parent })
+  window.dispatchEvent(event)
+}
+
+const plain = (v) => JSON.parse(JSON.stringify(v))
+
+test('inside a layout, the chat tells the page around it which session it shows', async () => {
+  const { host } = await mount({ framed: true, frames: [] })
+  const told = host.sent.filter((m) => m.data.type === 'webchat-session').map((m) => plain(m.data))
+  assert.deepEqual(told.at(-1), { type: 'webchat-session', id: 'latest', busy: false })
+  assert.equal(host.sent.find((m) => m.data.type === 'webchat-session').origin, ORIGIN)
+})
+
+test('while the agent answers the chat says it is busy, then that the turn is done', async () => {
+  const { window, host } = await mount({ framed: true, frames: [] })
+  host.sent.length = 0
+  await send(window, 'hi')
+  const types = host.sent.map((m) => m.data.type === 'webchat-session' ? 'session:' + m.data.busy : m.data.type)
+  assert.ok(types.indexOf('session:true') >= 0, types.join())
+  assert.ok(types.indexOf('session:true') < types.lastIndexOf('session:false'), types.join())
+  assert.ok(types.indexOf('webchat-turn-done') > types.indexOf('session:true'), types.join())
+})
+
+test('the message names the note of the page around the chat', async () => {
+  const { window, posts } = await mount({ framed: true, frames: [{ name: 'chat', path: '/webchat/chat' }], page: 'demo/Рабочее место.md' })
+  await send(window, 'hi')
+  assert.equal(posts[0].view_page, 'demo/Рабочее место.md')
+})
+
+for (const bad of ['../x.md', '/etc/passwd.md', 'a\nb.md', 'x.html', 'a/./b.md', 'a//b.md', 42, 'x'.repeat(200) + '.md']) {
+  test(`a page note ${JSON.stringify(bad).slice(0, 40)} is not sent`, async () => {
+    const { window, posts } = await mount({ framed: true, frames: [{ name: 'chat', path: '/webchat/chat' }], page: bad })
+    await send(window, 'hi')
+    assert.equal(posts[0].view_page, undefined)
+  })
+}
+
+test('standalone, a message names no page', async () => {
+  const { window, posts } = await mount()
+  await send(window, 'hi')
+  assert.equal(posts[0].view_page, undefined)
+})
+
+test('the sessions part asks for the chat\'s session and marks it', async () => {
+  const { window, document, host } = await mount({ part: 'sessions', framed: true, frames: [] })
+  assert.equal(host.sent.filter((m) => m.data.type === 'webchat-session-request').length, 1)
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: false })
+  await new Promise((r) => setTimeout(r, 100))
+  const active = document.querySelector('.session-row.active .text')
+  assert.equal(active && active.textContent, 'Older')
+})
+
+test('the session the agent is answering in says so in the list', async () => {
+  const { window, document, host } = await mount({ part: 'sessions', framed: true, frames: [] })
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: true })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.match(document.querySelector('.session-row.active').textContent, /отвечает/)
+})
+
+test('a session-current from a window other than the page around it is ignored', async () => {
+  const { window, document, host } = await mount({ part: 'sessions', framed: true, frames: [] })
+  const event = new window.Event('message')
+  Object.assign(event, { data: { type: 'webchat-session-current', id: 'older', busy: true }, origin: ORIGIN, source: window })
+  window.dispatchEvent(event)
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: false })
+  const evil = new window.Event('message')
+  Object.assign(evil, { data: { type: 'webchat-session-current', id: 'latest', busy: true }, origin: 'https://attacker.example', source: host.parent })
+  window.dispatchEvent(evil)
+  await new Promise((r) => setTimeout(r, 100))
+  assert.equal(document.querySelector('.session-row.active .text').textContent, 'Older')
+  assert.doesNotMatch(document.getElementById('session-list').textContent, /отвечает/)
+})
+
+test('an ended chat says so in the list', async () => {
+  const { document } = await mount({ part: 'sessions', framed: true, frames: [], sessions: [{ id: 'gone', title: 'Gone', source: 'api_server', ended_at: 1764400000 }] })
+  assert.match(document.getElementById('session-list').textContent, /завершён/)
+})
+
+test('new chat in the sessions part opens it in the chat frame', async () => {
+  const { window, document, host, created } = await mount({ part: 'sessions', framed: true, frames: [] })
+  document.getElementById('new-chat').click()
+  await new Promise((r) => setTimeout(r, 100))
+  assert.deepEqual(created, ['fresh'])
+  const asks = host.sent.filter((m) => m.data.type === 'webchat-open-session')
+  assert.equal(asks.length, 1)
+  assert.equal(asks[0].data.id, 'fresh')
+  assert.equal(window.location.hash, '')
+})
+
+test('the chat part lists the chats in a switcher, and picking one opens it', async () => {
+  const { window, document } = await mount({ part: 'chat' })
+  const toggle = document.getElementById('session-switch')
+  assert.ok(toggle)
+  toggle.click()
+  await new Promise((r) => setTimeout(r, 100))
+  const pop = document.getElementById('session-pop')
+  assert.equal(pop.hidden, false)
+  const items = [...pop.querySelectorAll('[data-session]')]
+  assert.deepEqual(items.map((b) => b.textContent.trim().split('\n')[0]).map((x) => x.replace(/\s.*$/, '')), ['Latest', 'Older'])
+  assert.equal(pop.querySelector('[data-session].current').dataset.session, 'latest')
+  pop.querySelector('[data-session="older"]').click()
+  await new Promise((r) => setTimeout(r, 100))
+  assert.equal(window.location.hash, '#session=older')
+  assert.equal(pop.hidden, true)
+})
+
+test('the switcher starts a new chat', async () => {
+  const { window, document, created } = await mount({ part: 'chat' })
+  document.getElementById('session-switch').click()
+  await new Promise((r) => setTimeout(r, 100))
+  document.getElementById('switch-new').click()
+  await new Promise((r) => setTimeout(r, 100))
+  assert.deepEqual(created, ['fresh'])
+  assert.equal(window.location.hash, '#session=fresh')
+})
+
+test('the chat title shows the current chat beside the switcher', async () => {
+  const { document } = await mount({ part: 'chat', hash: '#session=older' })
+  assert.equal(document.getElementById('chat-title').textContent, 'Older')
+})
+
+test('a chat title from the list is text, never markup', async () => {
+  const { document } = await mount({ part: 'chat', sessions: [{ id: 'x1', title: '<img src=x onerror=alert(1)>', source: 'api_server' }] })
+  document.getElementById('session-switch').click()
+  await new Promise((r) => setTimeout(r, 100))
+  assert.equal(document.querySelector('#session-pop img'), null)
+  assert.match(document.getElementById('session-pop').textContent, /<img src=x/)
+})
+
+test('the list starts saying «отвечает» when the chat it already marks starts answering', async () => {
+  const { window, document, host } = await mount({ part: 'sessions', framed: true, frames: [] })
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: false })
+  await new Promise((r) => setTimeout(r, 100))
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: true })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.match(document.querySelector('.session-row.active').textContent, /отвечает/)
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: false })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.doesNotMatch(document.getElementById('session-list').textContent, /отвечает/)
 })

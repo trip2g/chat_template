@@ -25,57 +25,108 @@ file explorer over the site's own stored files.
 | `webchat.md` | the page note, served at `/webchat` (`layout: webchat`) |
 | `_webchat/README.md` | notes for whoever edits the page: where each part lives, the rules that keep it working |
 | `webchat/sessions.md`, `webchat/chat.md`, `webchat/files.md` | the chat list, the chat and the files as pages of their own (`/webchat/sessions`, `/webchat/chat`, `/webchat/files`), for putting into frames |
-| `_layouts/view.html` | a page made of frames of other pages of the site, laid out from the note's `view:` |
+| `_layouts/view.html` | a page made of frames of other pages of the site, laid out from the note's ```` ```view ```` block |
 
 ## A page made of frames
 
 A note with `layout: view` shows other pages of the same site side by side, in
-rows or in tabs. The layout is the note's `view:` frontmatter, a tree of nodes:
+rows or in tabs. The layout is the first ```` ```view ```` block in the note, a JSON
+tree of nodes. It is the page's one layout, the same for everyone who opens it:
 
 | Node | Fields |
 |---|---|
 | `split` | `direction` (`row` or `column`), `items`, `sizes` (CSS grid: `240px`, `1fr`, `30%`), `resizable: true` for drag handles, `name` |
 | `frame` | `name`, `src`: a path on this site whose first segment does not start with `_` and is not `admin`, `oauth2`, `api` or `graphql`, with no `%` in it; a query is dropped, a hash is kept |
-| `tabs` | `items`: frames with a `title` |
+| `sessions` | the chat list (`/webchat/sessions`) in a frame named `sessions`, or `name`; `title` in tabs |
+| `tabs` | `items`: frames or `sessions` with a `title` |
 | `message` | `text` |
 | `responsive` | `branches`: `{ min, layout }`; `min` is `mobile` (0), `tablet` (768), `desktop` (1200) or a number of pixels; the widest branch that fits wins, again on every resize |
 
-```yaml
+````markdown
 ---
 title: Site project
 layout: view
-view:
-  type: responsive
-  branches:
-    - min: desktop
-      layout:
-        type: split
-        name: main
-        direction: row
-        sizes: ["1fr", "420px"]
-        resizable: true
-        items:
-          - { type: frame, name: board, src: /projects/site/board }
-          - { type: frame, name: chat, src: /webchat/chat }
-    - min: mobile
-      layout:
-        type: tabs
-        items:
-          - { type: frame, name: board, title: Board, src: /projects/site/board }
-          - { type: frame, name: chat, title: Chat, src: /webchat/chat }
 ---
+
+```view
+{
+  "type": "responsive",
+  "branches": [
+    {
+      "min": "desktop",
+      "layout": {
+        "type": "split",
+        "name": "main",
+        "direction": "row",
+        "sizes": [
+          "240px",
+          "1fr",
+          "420px"
+        ],
+        "resizable": true,
+        "items": [
+          {
+            "type": "sessions"
+          },
+          {
+            "type": "frame",
+            "name": "board",
+            "src": "/projects/site/board"
+          },
+          {
+            "type": "frame",
+            "name": "chat",
+            "src": "/webchat/chat"
+          }
+        ]
+      }
+    },
+    {
+      "min": "mobile",
+      "layout": {
+        "type": "tabs",
+        "items": [
+          {
+            "type": "frame",
+            "name": "board",
+            "title": "Board",
+            "src": "/projects/site/board"
+          },
+          {
+            "type": "frame",
+            "name": "chat",
+            "title": "Chat",
+            "src": "/webchat/chat"
+          },
+          {
+            "type": "sessions",
+            "title": "Chats"
+          }
+        ]
+      }
+    }
+  ]
+}
 ```
+````
 
 - Each iframe's `name` is the frame's name. Every frame is sandboxed (`allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation-by-user-activation`: no downloads, the whole page navigated only on a click). A sandboxed frame may not navigate a sibling, so `<a href="/webchat/chat#session=abc" target="chat">` in another frame opens a new tab; the chat list asks the outer page to open the chat in the `chat` frame instead.
 - Sizes: `px` from 48 to 4000, `%` at least 5, `fr` from 0.1 to 100; anything else is `1fr`.
 - At most 8 frames on screen at once.
 - The chat opens `#session=<id>`, or the latest chat when the address names none, and follows `hashchange`.
-- A dragged size is kept in the browser per page and split `name`, until the name or the number of items changes.
+- **A dragged size goes into the note.** When the drag ends the page rewrites the block with the new sizes (shares of 100, in `fr`) through trip2g's `updateNotes`, replacing the exact text it was drawn from, so an edit made meanwhile is never overwritten: the page asks to be reloaded instead. That needs the visitor to be the site's admin. For anyone else the size is kept in this browser only, per page and split `name`, and only while the note still holds the sizes it was dragged from; the page says so once.
+- **The chat and the chat list talk through the outer page.** The chat tells the outer page which chat it shows and whether the agent is answering; the outer page passes it on to its other frames, so the list marks the open chat and shows "answering…". A chat picked in the list, or a new chat started there, opens in the `chat` frame.
+- **The chat part has a switcher** beside its title: the chats, newest first, and "New chat". It needs no `sessions` node.
 - An unknown node type, a `src` that is not a path on this site, a tree deeper than 8 levels, over 64 nodes or over 32 KB is refused with a visible "not supported".
 
 ### The agent changes the layout
 
-An answer may carry a fenced block
+To change the page for everyone, the agent edits the ```` ```view ```` block in the
+page's note and saves it. When the agent's answer ends, the chat tells the outer
+page, which reads its own note again and draws the new layout if the block
+changed (once more five seconds later if it had not yet).
+
+An answer may also carry a fenced block
 
 ````
 ```view
@@ -85,16 +136,18 @@ An answer may carry a fenced block
 
 The chat page hides it and, when the answer ends, hands it to the page around it
 (`postMessage`, this origin only; the outer page accepts it only from its frame
-named `chat`). A whole tree replaces the layout until the tab is reloaded;
-`{"type":"open","target":"<frame>","src":"/path"}` changes one frame and, in
-`tabs`, switches to it. The block is parsed as JSON and never run. Nothing is
-stored on the server: a reload brings back the note's `view:`.
+named `chat`). `{"type":"open","target":"<frame>","src":"/path"}` changes one frame
+and, in `tabs`, switches to it; a whole tree replaces the layout. Both last until
+the tab is reloaded and change nothing in the note, and a size dragged in such a
+layout stays in the browser. The block is parsed as JSON and never run.
 
 ### The agent knows what is open
 
 On every message the chat asks the outer page which frames are open and at
 which paths, and sends them as `view: [{ "name": "board", "path": "/projects/site/board" }, …]`
-beside the message. A name outside `[a-z][a-z0-9_-]{0,31}` or a path outside
+beside the message, and the outer page's note as `view_page` (`projects/site.md`;
+a path of letters, digits, spaces and `_ . ( ) -` in folders, ending in `.md`,
+at most 160 characters, or nothing). A name outside `[a-z][a-z0-9_-]{0,31}` or a path outside
 `^/[a-z0-9._/-]{1,120}$` is dropped, so a frame that went somewhere unusual is
 simply not mentioned. A chat in a frame that needs to sign in asks the outer page,
 which goes to the sign-in door itself. A chat opened on its own sends no `view`.

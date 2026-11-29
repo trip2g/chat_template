@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ title }}</title>
 
-<script type="application/json" id="view-default">{{ json(note.M().Get("view")) }}</script>
+<script type="application/json" id="view-default">{{ range i, b := note.PartialRenderer().CodeBlocks("view") }}{{ if i == 0 }}{{ json(b.Content) }}{{ end }}{{ end }}</script>
+<script type="application/json" id="view-note">{{ json(note.Path()) }}</script>
 
 <script>
   try {
@@ -80,6 +81,11 @@
   var CLOSED_SEGMENTS = ['admin', 'oauth2', 'api', 'graphql']
   var CHAT_FRAME = 'chat'
   var CHAT_PAGE = '/webchat/chat'
+  var SESSIONS_PAGE = '/webchat/sessions'
+  var SESSIONS_FRAME = 'sessions'
+  var GRAPHQL = '/_system/graphql'
+  var UPDATE_NOTES = 'mutation ($input: UpdateNotesInput!) { updateNotes(input: $input) { __typename } }'
+  var REREAD_AGAIN_MS = 5000
   var SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/
   var SIGN_IN = '/_system/webchatproxy/oauth2/start'
   var SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation-by-user-activation'
@@ -89,11 +95,15 @@
   var MAX_FRAMES = 8
 
   var TEXT = {
-    ru: { unsupported: 'не поддерживается', noView: 'У этой страницы нет раскладки (view в frontmatter).',
+    ru: { unsupported: 'не поддерживается', noView: 'У этой страницы нет раскладки (блока ```view в заметке).',
+      localOnly: 'Размеры сохранены только в этом браузере: общую раскладку меняет администратор сайта или агент.',
+      noteChanged: 'Раскладку в заметке изменили, пока вы двигали. Обновите страницу.',
       refused: 'Раскладка не применена: %s', noFrame: 'нет рамки «%s»', close: 'Закрыть',
       tooBig: 'слишком большая', tooDeep: 'слишком глубокая', tooMany: 'слишком много частей', notJSON: 'это не JSON',
       badSrc: 'адрес не на этом сайте' },
-    en: { unsupported: 'not supported', noView: 'This page has no layout (view in the frontmatter).',
+    en: { unsupported: 'not supported', noView: 'This page has no layout (no ```view block in the note).',
+      localOnly: 'The sizes are kept in this browser only: the shared layout is changed by the site admin or the agent.',
+      noteChanged: 'The layout in the note changed while you dragged. Reload the page.',
       refused: 'Layout not applied: %s', noFrame: 'no frame "%s"', close: 'Close',
       tooBig: 'too large', tooDeep: 'too deep', tooMany: 'too many parts', notJSON: 'not JSON',
       badSrc: 'the address is not on this site' },
@@ -141,6 +151,10 @@
     return { type: 'message', text: t('unsupported') + (what ? ': ' + what : '') }
   }
 
+  function sessionsFrame(node) {
+    return { type: 'frame', name: node.name === undefined ? SESSIONS_FRAME : node.name, title: node.title, src: SESSIONS_PAGE }
+  }
+
   function checkFrame(node, names, withTitle) {
     if (typeof node.name !== 'string' || !NAME.test(node.name)) return unsupported('frame name')
     if (names[node.name]) return unsupported('frame ' + node.name)
@@ -159,6 +173,7 @@
     if (depth > LIMITS.depth) throw new Refusal(t('tooDeep'))
     if (!plainObject(node)) return unsupported()
     if (node.type === 'frame') return checkFrame(node, names, false)
+    if (node.type === 'sessions') return checkFrame(sessionsFrame(node), names, false)
     if (node.type === 'message') return { type: 'message', text: typeof node.text === 'string' ? node.text.slice(0, LIMITS.text) : '' }
     if (node.type === 'split') return checkSplit(node, depth, budget, names)
     if (node.type === 'tabs') return checkTabs(node, depth, budget, names)
@@ -183,6 +198,7 @@
       resizable: node.resizable === true,
       items: items.map(function (item) { return checkNode(item, depth + 1, budget, names) }),
       sizes: items.map(function (item, i) { return typeof sizes[i] === 'string' && validSize(sizes[i].trim()) ? sizes[i].trim() : '1fr' }),
+      source: node,
     }
     if (typeof node.name === 'string' && NAME.test(node.name)) split.name = node.name
     return split
@@ -196,6 +212,7 @@
       items: items.map(function (item) {
         budget.nodes += 1
         if (budget.nodes > LIMITS.nodes) throw new Refusal(t('tooMany'))
+        if (plainObject(item) && item.type === 'sessions') return checkFrame(sessionsFrame(item), names, true)
         if (!plainObject(item) || item.type !== 'frame') return { type: 'message', text: t('unsupported'), title: '?' }
         return checkFrame(item, names, true)
       }),
@@ -262,9 +279,17 @@
   var current = null
   var activeTabs = {}
   var shownBranch = []
+  var note = { path: null, text: null, raw: null, writable: true }
+  var fromNote = false
+  var saving = Promise.resolve()
+  var chatSession = null
 
   function sizesKey(name) {
     return 'view_sizes:' + location.pathname + ':' + name
+  }
+
+  function sameSizes(a, b) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every(function (size, i) { return size === b[i] })
   }
 
   function savedSizes(split) {
@@ -274,15 +299,63 @@
       if (!plainObject(saved) || saved.count !== split.items.length || !Array.isArray(saved.sizes)) return null
       if (saved.sizes.length !== split.items.length) return null
       if (!saved.sizes.every(validSize)) return null
+      if (!sameSizes(saved.base, split.sizes)) return null
       return saved.sizes
     } catch (e) {
       return null
     }
   }
 
-  function saveSizes(split, sizes) {
+  function cacheSizes(split, sizes) {
     if (!split.name) return
-    try { localStorage.setItem(sizesKey(split.name), JSON.stringify({ count: split.items.length, sizes: sizes })) } catch (e) {}
+    try { localStorage.setItem(sizesKey(split.name), JSON.stringify({ count: split.items.length, base: split.sizes, sizes: sizes })) } catch (e) {}
+  }
+
+  function forgetSizes(split) {
+    if (!split.name) return
+    try { localStorage.removeItem(sizesKey(split.name)) } catch (e) {}
+  }
+
+  function writeNote(find, replace) {
+    var change = { patch: { path: note.path, find: find, replace: replace } }
+    var request = {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: UPDATE_NOTES, variables: { input: { changes: [change] } } }),
+    }
+    return fetch(GRAPHQL, request).then(function (res) {
+      return res.json()
+    }).then(function (body) {
+      var answer = body && body.data && body.data.updateNotes
+      return answer ? answer.__typename : 'refused'
+    }).catch(function () {
+      return 'refused'
+    })
+  }
+
+  function keepSizes(split, sizes) {
+    if (!fromNote || !note.writable || !note.path) {
+      cacheSizes(split, sizes)
+      return
+    }
+    saving = saving.then(function () {
+      var before = split.source.sizes
+      split.source.sizes = sizes
+      var replace = JSON.stringify(note.raw, null, 2) + '\n'
+      return writeNote(note.text, replace).then(function (outcome) {
+        if (outcome === 'UpdateNotesSuccessPayload') {
+          note.text = replace
+          split.sizes = sizes
+          forgetSizes(split)
+          return
+        }
+        split.source.sizes = before
+        note.writable = false
+        cacheSizes(split, sizes)
+        showBanner(outcome === 'UpdateNotesPatchNotFoundPayload' ? t('noteChanged') : t('localOnly'))
+      })
+    })
   }
 
   function template(sizes, resizable) {
@@ -345,7 +418,7 @@
         handle.removeEventListener('pointermove', move)
         handle.removeEventListener('pointerup', end)
         handle.removeEventListener('pointercancel', end)
-        if (latest) { update(latest); saveSizes(split, latest) }
+        if (latest) { update(latest); keepSizes(split, latest) }
       }
       handle.addEventListener('pointermove', move)
       handle.addEventListener('pointerup', end)
@@ -359,7 +432,7 @@
     iframe.setAttribute('name', frame.name)
     iframe.setAttribute('sandbox', SANDBOX)
     iframe.title = frame.title || frame.name
-    iframe.src = frame.src
+    iframe.src = frame.name === CHAT_FRAME && chatSession && frame.src === CHAT_PAGE ? CHAT_PAGE + '#session=' + chatSession.id : frame.src
     return iframe
   }
 
@@ -490,6 +563,7 @@
     if (checked.type === 'message' && !(plainObject(raw) && raw.type === 'message')) throw new Refusal(checked.text)
     checkSelected(checked)
     current = checked
+    fromNote = false
     render()
   }
 
@@ -500,6 +574,53 @@
       if (e instanceof Refusal) showBanner(t('refused', e.reason))
       else showBanner(t('refused', t('unsupported')))
     }
+  }
+
+  function useNote(text) {
+    var raw = parseView(text)
+    var checked = checkTree(raw)
+    checkSelected(checked)
+    note.text = text
+    note.raw = raw
+    note.writable = true
+    current = checked
+    fromNote = true
+  }
+
+  function readScript(doc, id) {
+    var node = doc.getElementById(id)
+    if (!node || !node.textContent.trim()) return null
+    return JSON.parse(node.textContent)
+  }
+
+  function reread() {
+    return fetch(location.pathname, { credentials: 'same-origin' }).then(function (res) {
+      return res.ok ? res.text() : null
+    }).then(function (html) {
+      if (!html) return false
+      var text = readScript(new DOMParser().parseFromString(html, 'text/html'), 'view-default')
+      if (typeof text !== 'string' || text === note.text) return false
+      useNote(text)
+      render()
+      return true
+    }).catch(function (e) {
+      showBanner(t('refused', e instanceof Refusal ? e.reason : t('notJSON')))
+      return true
+    })
+  }
+
+  function rereadAfterTurn() {
+    reread().then(function (changed) {
+      if (!changed) setTimeout(reread, REREAD_AGAIN_MS)
+    })
+  }
+
+  function tellFrames(except) {
+    var message = { type: 'webchat-session-current', id: chatSession ? chatSession.id : null, busy: Boolean(chatSession && chatSession.busy) }
+    document.querySelectorAll('#view-root iframe').forEach(function (f) {
+      if (f === except || !f.contentWindow) return
+      f.contentWindow.postMessage(message, location.origin)
+    })
   }
 
   function ownFrame(source) {
@@ -537,11 +658,20 @@
       }
       return
     }
+    if (data.type === 'webchat-session-request') {
+      if (chatSession) e.source.postMessage({ type: 'webchat-session-current', id: chatSession.id, busy: chatSession.busy }, location.origin)
+      return
+    }
     if (frame.getAttribute('name') !== CHAT_FRAME) return
     if (data.type === 'webchat-view') applyText(data.view)
     if (data.type === 'webchat-view-state-request') {
-      e.source.postMessage({ type: 'webchat-view-state', id: data.id, frames: openFrames() }, location.origin)
+      e.source.postMessage({ type: 'webchat-view-state', id: data.id, frames: openFrames(), page: note.path }, location.origin)
     }
+    if (data.type === 'webchat-session' && typeof data.id === 'string' && SESSION_ID.test(data.id)) {
+      chatSession = { id: data.id, busy: data.busy === true }
+      tellFrames(frame)
+    }
+    if (data.type === 'webchat-turn-done') rereadAfterTurn()
   })
 
   var resizeTimer = null
@@ -560,10 +690,9 @@
   })
 
   try {
-    var initial = JSON.parse(document.getElementById('view-default').textContent || 'null')
-    if (initial === null) current = null
-    else current = checkTree(initial)
-    checkSelected(current)
+    note.path = readScript(document, 'view-note')
+    var initial = readScript(document, 'view-default')
+    if (typeof initial === 'string') useNote(initial)
     render()
   } catch (e) {
     current = null
