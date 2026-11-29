@@ -38,17 +38,33 @@ const BOARD_AND_CHAT = {
   ],
 }
 
+const VIEW_JET = '{{ range i, b := note.PartialRenderer().CodeBlocks("view") }}{{ if i == 0 }}{{ json(b.Content) }}{{ end }}{{ end }}'
+const PATH_JET = '{{ json(note.Path()) }}'
+const NOTE_PATH = 'projects/site.md'
+
+function blockText(view) {
+  if (view === undefined) return null
+  return typeof view === 'string' ? view : JSON.stringify(view, null, 2) + '\n'
+}
+
 function page(view) {
+  const text = blockText(view)
   return SOURCE.replace('{{ title }}', 'view')
-    .replace('{{ json(note.M().Get("view")) }}', JSON.stringify(view === undefined ? null : view).replace(/</g, '\\u003c'))
+    .replace(VIEW_JET, text === null ? '' : JSON.stringify(text).replace(/</g, '\\u003c'))
+    .replace(PATH_JET, JSON.stringify(NOTE_PATH))
+}
+
+function graphqlOK() {
+  return { ok: true, status: 200, json: async () => ({ data: { updateNotes: { __typename: 'UpdateNotesSuccessPayload' } } }) }
 }
 
 function chatWindow(document) {
   return document.querySelector('iframe[name="chat"]').contentWindow
 }
 
-async function mount(view, { width = 1400, storage, onError } = {}) {
+async function mount(view, { width = 1400, storage, onError, fetch: answer = graphqlOK, rect = 600 } = {}) {
   const requested = []
+  const calls = []
   const loader = new (class extends ResourceLoader {
     fetch(url) {
       requested.push(url)
@@ -64,10 +80,15 @@ async function mount(view, { width = 1400, storage, onError } = {}) {
     beforeParse(window) {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width })
       if (storage) for (const [k, v] of Object.entries(storage)) window.localStorage.setItem(k, v)
+      window.HTMLElement.prototype.getBoundingClientRect = () => ({ width: rect, height: rect, top: 0, left: 0, right: rect, bottom: rect })
+      window.fetch = async (url, options = {}) => {
+        calls.push({ url: String(url), options })
+        return answer(String(url), options)
+      }
     },
   })
   await new Promise((r) => setTimeout(r, 100))
-  return { dom, window: dom.window, document: dom.window.document, requested }
+  return { dom, window: dom.window, document: dom.window.document, requested, calls }
 }
 
 function frames(document) {
@@ -87,7 +108,7 @@ function banner(document) {
   return node ? node.textContent : ''
 }
 
-test('the frontmatter layout draws the board and the chat side by side on a desktop', async () => {
+test('the note\'s view block draws the board and the chat side by side on a desktop', async () => {
   const { document } = await mount(BOARD_AND_CHAT)
   assert.deepEqual(frames(document), [
     { name: 'board', src: '/projects/site/board' },
@@ -163,10 +184,10 @@ test('an unknown node type shows «не поддерживается» in its pl
   assert.equal(frames(document).length, 1)
 })
 
-test('a depth bomb in the frontmatter shows a refusal, not a hang', async () => {
+test('a depth bomb in the view block shows a refusal, not a hang', async () => {
   let node = { type: 'frame', name: 'chat', src: '/webchat/chat' }
   for (let i = 0; i < 200; i++) node = { type: 'split', items: [node] }
-  const { document } = await mount(node)
+  const { document } = await mount(JSON.stringify(node))
   assert.match(banner(document), /слишком глубокая/)
   assert.equal(frames(document).length, 0)
 })
@@ -250,25 +271,37 @@ test('the frames answer a view-state request with their names and paths only', a
   for (const f of answers[0].data.frames) assert.match(f.path, /^\/[A-Za-z0-9._~%/-]*$/)
 })
 
-test('a dragged size is restored for the same split name and item count', async () => {
+test('a cached size is restored while the note still holds the sizes it was dragged from', async () => {
   const key = 'view_sizes:/projects/site:main'
-  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 2, sizes: ['70fr', '30fr'] }) } })
+  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 2, base: ['1fr', '420px'], sizes: ['70fr', '30fr'] }) } })
   assert.equal(document.querySelector('.split').style.gridTemplateColumns, '70fr 6px 30fr')
 })
 
-test('a dragged size is dropped when the item count changed', async () => {
+test('a cached size gives way once the note holds other sizes', async () => {
   const key = 'view_sizes:/projects/site:main'
-  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 3, sizes: ['1fr', '1fr', '1fr'] }) } })
+  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 2, base: ['1fr', '300px'], sizes: ['70fr', '30fr'] }) } })
   assert.equal(document.querySelector('.split').style.gridTemplateColumns, '1fr 6px 420px')
 })
 
-test('a stored size that is not a size is ignored', async () => {
+test('a cached size without the sizes it was dragged from is ignored', async () => {
   const key = 'view_sizes:/projects/site:main'
-  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 2, sizes: ['1fr;background:url(x)', '1fr'] }) } })
+  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 2, sizes: ['70fr', '30fr'] }) } })
   assert.equal(document.querySelector('.split').style.gridTemplateColumns, '1fr 6px 420px')
 })
 
-test('a page without view: says so', async () => {
+test('a cached size is dropped when the item count changed', async () => {
+  const key = 'view_sizes:/projects/site:main'
+  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 3, base: ['1fr', '420px'], sizes: ['1fr', '1fr', '1fr'] }) } })
+  assert.equal(document.querySelector('.split').style.gridTemplateColumns, '1fr 6px 420px')
+})
+
+test('a cached size that is not a size is ignored', async () => {
+  const key = 'view_sizes:/projects/site:main'
+  const { document } = await mount(BOARD_AND_CHAT, { storage: { [key]: JSON.stringify({ count: 2, base: ['1fr', '420px'], sizes: ['1fr;background:url(x)', '1fr'] }) } })
+  assert.equal(document.querySelector('.split').style.gridTemplateColumns, '1fr 6px 420px')
+})
+
+test('a note without a view block says so', async () => {
   const { document } = await mount(undefined)
   assert.match(document.querySelector('.message').textContent, /нет раскладки/)
 })
@@ -461,3 +494,201 @@ for (const [sizes, want] of [[['0.05fr', '1fr'], '1fr 6px 1fr'], [['101fr', '1fr
     assert.equal(document.querySelector('.split').style.gridTemplateColumns, want)
   })
 }
+
+function drag(window, document, delta) {
+  const handle = document.querySelector('.handle')
+  const fire = (type, x) => {
+    const e = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.assign(e, { clientX: x, clientY: x, pointerId: 1 })
+    handle.dispatchEvent(e)
+  }
+  fire('pointerdown', 0)
+  fire('pointermove', delta)
+  fire('pointerup', delta)
+}
+
+function writes(calls) {
+  return calls.filter((c) => c.url === '/_system/graphql').map((c) => JSON.parse(c.options.body).variables.input.changes[0])
+}
+
+const tick = (ms = 50) => new Promise((r) => setTimeout(r, ms))
+
+test('a drag writes the new sizes into the note\'s view block', async () => {
+  const { window, document, calls } = await mount(BOARD_AND_CHAT)
+  drag(window, document, 100)
+  await tick()
+  const sent = writes(calls)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].patch.path, NOTE_PATH)
+  assert.equal(sent[0].patch.find, blockText(BOARD_AND_CHAT))
+  const tree = JSON.parse(sent[0].patch.replace)
+  assert.deepEqual(tree.branches[0].layout.sizes, ['58.3fr', '41.7fr'])
+  assert.deepEqual(tree.branches[1], BOARD_AND_CHAT.branches[1])
+  assert.equal(window.localStorage.getItem('view_sizes:/projects/site:main'), null)
+})
+
+test('the second drag patches the text the first one wrote', async () => {
+  const { window, document, calls } = await mount(BOARD_AND_CHAT)
+  drag(window, document, 100)
+  await tick()
+  drag(window, document, -100)
+  await tick()
+  const sent = writes(calls)
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].patch.find, sent[0].patch.replace)
+})
+
+test('a drag the site refuses stays in this browser and says so once', async () => {
+  const refuse = async () => ({ ok: true, status: 200, json: async () => ({ errors: [{ message: 'missing X-API-Key in request header' }], data: null }) })
+  const { window, document, calls } = await mount(BOARD_AND_CHAT, { fetch: refuse })
+  drag(window, document, 100)
+  await tick()
+  const saved = JSON.parse(window.localStorage.getItem('view_sizes:/projects/site:main'))
+  assert.deepEqual(saved, { count: 2, base: ['1fr', '420px'], sizes: ['58.3fr', '41.7fr'] })
+  assert.match(banner(document), /только в этом браузере/)
+  drag(window, document, 50)
+  await tick()
+  assert.equal(writes(calls).length, 1)
+})
+
+test('a drag onto a note that changed meanwhile asks to reload', async () => {
+  const changed = async () => ({ ok: true, status: 200, json: async () => ({ data: { updateNotes: { __typename: 'UpdateNotesPatchNotFoundPayload' } } }) })
+  const { window, document } = await mount(BOARD_AND_CHAT, { fetch: changed })
+  drag(window, document, 100)
+  await tick()
+  assert.match(banner(document), /обновите страницу/i)
+})
+
+test('a layout the chat put in place is not written into the note', async () => {
+  const { window, document, calls } = await mount(BOARD_AND_CHAT)
+  post(window, { type: 'webchat-view', view: JSON.stringify({ type: 'split', name: 'temp', resizable: true, items: [{ type: 'frame', name: 'board', src: '/b' }, { type: 'frame', name: 'chat', src: '/webchat/chat' }] }) }, { from: chatWindow(document) })
+  drag(window, document, 100)
+  await tick()
+  assert.equal(writes(calls).length, 0)
+  assert.ok(window.localStorage.getItem('view_sizes:/projects/site:temp'))
+})
+
+test('a sessions node draws the chat list in a frame named sessions', async () => {
+  const view = { type: 'split', items: [{ type: 'sessions' }, { type: 'frame', name: 'chat', src: '/webchat/chat' }] }
+  const { document } = await mount(view)
+  assert.deepEqual(frames(document), [{ name: 'sessions', src: '/webchat/sessions' }, { name: 'chat', src: '/webchat/chat' }])
+})
+
+test('a sessions node may carry its own name and sit in tabs', async () => {
+  const view = { type: 'tabs', items: [{ type: 'sessions', name: 'list', title: 'Чаты' }, { type: 'frame', name: 'chat', title: 'Чат', src: '/webchat/chat' }] }
+  const { document } = await mount(view)
+  assert.deepEqual(frames(document), [{ name: 'list', src: '/webchat/sessions' }, { name: 'chat', src: '/webchat/chat' }])
+  assert.equal(document.querySelector('.tabs .bar button').textContent, 'Чаты')
+})
+
+test('a sessions node never takes a src of its own', async () => {
+  const view = { type: 'split', items: [{ type: 'sessions', src: '/elsewhere' }, { type: 'frame', name: 'chat', src: '/webchat/chat' }] }
+  const { document } = await mount(view)
+  assert.equal(frames(document)[0].src, '/webchat/sessions')
+})
+
+function spyFrames(document) {
+  const got = {}
+  document.querySelectorAll('#view-root iframe').forEach((f) => {
+    const name = f.getAttribute('name')
+    got[name] = []
+    f.contentWindow.postMessage = (data, origin) => got[name].push({ data, origin })
+  })
+  return got
+}
+
+const SESSIONS_AND_CHAT = { type: 'split', items: [{ type: 'sessions' }, { type: 'frame', name: 'chat', src: '/webchat/chat' }] }
+
+test('the chat\'s current session reaches the other frames, not the chat itself', async () => {
+  const { window, document } = await mount(SESSIONS_AND_CHAT)
+  const got = spyFrames(document)
+  post(window, { type: 'webchat-session', id: 'abc_1', busy: true }, { from: chatWindow(document) })
+  assert.deepEqual(got.sessions.map((m) => JSON.parse(JSON.stringify(m.data))), [{ type: 'webchat-session-current', id: 'abc_1', busy: true }])
+  assert.equal(got.sessions[0].origin, 'https://agent.example.com')
+  assert.equal(got.chat.length, 0)
+})
+
+test('a frame that asks gets the chat\'s last session', async () => {
+  const { window, document } = await mount(SESSIONS_AND_CHAT)
+  post(window, { type: 'webchat-session', id: 'abc_1', busy: false }, { from: chatWindow(document) })
+  const got = spyFrames(document)
+  post(window, { type: 'webchat-session-request' }, { from: document.querySelector('iframe[name="sessions"]').contentWindow })
+  assert.deepEqual(got.sessions.map((m) => JSON.parse(JSON.stringify(m.data))), [{ type: 'webchat-session-current', id: 'abc_1', busy: false }])
+})
+
+test('a session from a frame other than the chat, or with a bad id, is not relayed', async () => {
+  const { window, document } = await mount(SESSIONS_AND_CHAT)
+  const got = spyFrames(document)
+  post(window, { type: 'webchat-session', id: 'abc_1' }, { from: document.querySelector('iframe[name="sessions"]').contentWindow })
+  for (const id of ['../x', 'a b', 42, '']) post(window, { type: 'webchat-session', id }, { from: chatWindow(document) })
+  assert.equal(got.sessions.length, 0)
+})
+
+test('the view state names the note the page is', async () => {
+  const { window, document } = await mount(BOARD_AND_CHAT)
+  const answers = []
+  chatWindow(document).postMessage = (data) => answers.push(data)
+  post(window, { type: 'webchat-view-state-request', id: 'q1' }, { from: chatWindow(document) })
+  assert.equal(answers[0].page, NOTE_PATH)
+})
+
+function pageAnswer(view) {
+  return async (url) => {
+    if (url === '/projects/site') return { ok: true, status: 200, text: async () => page(view) }
+    return graphqlOK()
+  }
+}
+
+const OTHER = { type: 'split', name: 'main', resizable: true, sizes: ['1fr', '1fr'], items: [
+  { type: 'frame', name: 'desktop', src: '/demo/desktop' },
+  { type: 'split', direction: 'column', items: [{ type: 'frame', name: 'chat', src: '/webchat/chat' }, { type: 'sessions' }] },
+] }
+
+test('after the agent\'s turn the page reads its note again and draws the new layout', async () => {
+  const { window, document } = await mount(BOARD_AND_CHAT, { fetch: pageAnswer(OTHER) })
+  post(window, { type: 'webchat-turn-done' }, { from: chatWindow(document) })
+  await tick()
+  assert.deepEqual(frames(document).map((f) => f.name), ['desktop', 'chat', 'sessions'])
+})
+
+test('the new layout is the one the next drag writes from', async () => {
+  const { window, document, calls } = await mount(BOARD_AND_CHAT, { fetch: pageAnswer(OTHER) })
+  post(window, { type: 'webchat-turn-done' }, { from: chatWindow(document) })
+  await tick()
+  drag(window, document, 100)
+  await tick()
+  assert.equal(writes(calls)[0].patch.find, blockText(OTHER))
+})
+
+test('a reread keeps the chat on the session it shows', async () => {
+  const { window, document } = await mount(BOARD_AND_CHAT, { fetch: pageAnswer(OTHER) })
+  post(window, { type: 'webchat-session', id: 'abc_1', busy: false }, { from: chatWindow(document) })
+  post(window, { type: 'webchat-turn-done' }, { from: chatWindow(document) })
+  await tick()
+  assert.equal(document.querySelector('iframe[name="chat"]').getAttribute('src'), '/webchat/chat#session=abc_1')
+})
+
+test('a turn that left the note as it was draws nothing again', async () => {
+  const { window, document } = await mount(BOARD_AND_CHAT, { fetch: pageAnswer(BOARD_AND_CHAT) })
+  const before = document.querySelector('iframe[name="chat"]')
+  post(window, { type: 'webchat-turn-done' }, { from: chatWindow(document) })
+  await tick()
+  assert.equal(document.querySelector('iframe[name="chat"]'), before)
+})
+
+test('a turn-done from a frame other than the chat reads nothing', async () => {
+  const { window, document, calls } = await mount(SESSIONS_AND_CHAT, { fetch: pageAnswer(OTHER) })
+  post(window, { type: 'webchat-turn-done' }, { from: document.querySelector('iframe[name="sessions"]').contentWindow })
+  await tick()
+  assert.equal(calls.filter((c) => c.url === '/projects/site').length, 0)
+})
+
+test('a note that now holds a hostile tree keeps the layout and shows the refusal', async () => {
+  let node = { type: 'frame', name: 'chat', src: '/webchat/chat' }
+  for (let i = 0; i < 200; i++) node = { type: 'split', items: [node] }
+  const { window, document } = await mount(BOARD_AND_CHAT, { fetch: pageAnswer(JSON.stringify(node)) })
+  post(window, { type: 'webchat-turn-done' }, { from: chatWindow(document) })
+  await tick()
+  assert.match(banner(document), /слишком глубокая/)
+  assert.deepEqual(frames(document).map((f) => f.name), ['board', 'chat'])
+})
