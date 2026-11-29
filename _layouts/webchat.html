@@ -187,11 +187,12 @@
   .chat > header .note { flex: none; margin: 0; max-width: 42%; text-align: right; }
   .chat > header .switch { display: none; }
   .app[data-part="chat"] .chat > header .switch { display: inline-flex; }
-  .session-pop { left: 8px; right: auto; width: min(340px, calc(100vw - 16px)); max-height: 60vh; overflow-y: auto; }
+  .session-pop { left: 8px; right: auto; width: min(460px, calc(100vw - 16px)); max-height: 60vh; overflow-y: auto; }
   .session-pop .switch-new { color: var(--accent); font-weight: 600; }
   .session-pop .switch-list button { display: flex; width: 100%; gap: 8px; align-items: baseline; }
   .session-pop .switch-list button .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .session-pop .switch-list button.current { background: var(--user); }
+  .session-pop .switch-list button .muted { flex: none; font-size: 12px; }
   .session .status { color: var(--accent); font-size: 12px; margin-left: 6px; }
   .session .status.ended { color: var(--muted); }
   .chat > header .note[hidden] { display: none; }
@@ -1203,7 +1204,7 @@
         var rename = el('button', { type: 'button', class: 'rename', 'aria-label': t('rename'), title: t('rename') })
         rename.addEventListener('click', function () { startRename(text, s.id) })
         var opener = PART === 'sessions'
-          ? el('a', { class: 'session', href: CHAT_PAGE + sessionHash(s.id), target: CHAT_FRAME, 'data-id': s.id, onclick: function (e) { openInChatFrame(e, s.id) } })
+          ? el('a', { class: 'session', href: CHAT_PAGE + sessionHash(s.id), target: CHAT_FRAME, onclick: function (e) { openInChatFrame(e, s.id) } })
           : el('button', { class: 'session', onclick: function () { location.hash = sessionHash(s.id); setTab('chat') } })
         opener.append(el('span', { class: 'title' }, s.source === 'telegram' ? el('span', { class: 'src', title: 'Telegram' }) : null, text),
           el('span', { class: 'muted' }, formatTime(s.last_active || s.started_at), status))
@@ -1250,19 +1251,9 @@
     var data = e.data
     if (!data || data.type !== 'webchat-session-current') return
     if (data.id !== null && (typeof data.id !== 'string' || !SESSION_ID.test(data.id))) return
-    var known = state.shown && state.shown.id === data.id
-    var finished = state.shown && state.shown.busy && data.busy !== true
+    var same = state.shown && state.shown.id === data.id && state.shown.busy === (data.busy === true)
     state.shown = { id: data.id, busy: data.busy === true }
-    if (!known || finished) loadSessions()
-    else markShown()
-  }
-
-  function markShown() {
-    $('session-list').querySelectorAll('.session-row').forEach(function (row) {
-      var link = row.querySelector('.session')
-      var id = link && link.dataset.id
-      row.classList.toggle('active', Boolean(state.shown && state.shown.id === id))
-    })
+    if (!same) loadSessions()
   }
 
   function openInChatFrame(e, id) {

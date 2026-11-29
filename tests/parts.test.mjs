@@ -341,3 +341,15 @@ test('a chat title from the list is text, never markup', async () => {
   assert.equal(document.querySelector('#session-pop img'), null)
   assert.match(document.getElementById('session-pop').textContent, /<img src=x/)
 })
+
+test('the list starts saying «отвечает» when the chat it already marks starts answering', async () => {
+  const { window, document, host } = await mount({ part: 'sessions', framed: true, frames: [] })
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: false })
+  await new Promise((r) => setTimeout(r, 100))
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: true })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.match(document.querySelector('.session-row.active').textContent, /отвечает/)
+  fromParent(window, host, { type: 'webchat-session-current', id: 'older', busy: false })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.doesNotMatch(document.getElementById('session-list').textContent, /отвечает/)
+})
