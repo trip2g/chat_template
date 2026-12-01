@@ -25,9 +25,9 @@ file explorer over the site's own stored files.
 | File | What it is |
 |---|---|
 | `_layouts/webchat.html` | the whole page |
-| `webchat.md` | the page note, served at `/webchat` (`layout: webchat`) |
+| `webchat.md` | the page note, served at `/webchat` (`layout: webchat`, `free: true`: the page opens without a site sign-in; the chat itself still asks for its own) |
 | `_webchat/README.md` | notes for whoever edits the page: where each part lives, the rules that keep it working |
-| `webchat/sessions.md`, `webchat/chat.md`, `webchat/files.md` | the chat list, the chat and the files as pages of their own (`/webchat/sessions`, `/webchat/chat`, `/webchat/files`), for putting into frames |
+| `webchat/sessions.md`, `webchat/chat.md`, `webchat/files.md` | the chat list, the chat and the files as pages of their own (`/webchat/sessions`, `/webchat/chat`, `/webchat/files`), for putting into frames; `free: true` like the page |
 | `_layouts/view.html` | a page made of frames of other pages of the site, laid out from the note's ```` ```view ```` block |
 
 ## A page made of frames
@@ -256,7 +256,7 @@ attach) to the code. Two rules:
 libraries the proxy serves, and renders injection payloads (raw HTML, styles, forms,
 remote pictures, `..` in file paths). `tests/view.test.mjs` feeds the frame layout
 hostile trees (other sites, `javascript:`, depth bombs, huge JSON, unknown types,
-messages from other origins); `tests/parts.test.mjs` covers the three parts, the
+messages from other origins); `tests/parts.test.mjs` covers the three parts, `tests/notes.test.mjs` that the page and its parts open without a site sign-in, the
 `#session=` address, the `view` block and the open frames sent with a message.
 Run them with jsdom 24 and the library directory of the proxy:
 
