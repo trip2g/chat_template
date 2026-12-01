@@ -4,18 +4,21 @@ A [trip2g](https://github.com/trip2g/trip2g) layout: a chat page for a
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) API server, with a
 file explorer over the site's own stored files.
 
-![The chat page: chat sessions on the left, a streamed reply about an attached PDF in the middle, the file explorer with a PDF preview on the right](docs/screenshot.png)
+![The chat page: chats grouped by day on the left, an answer about an attached PDF in the middle with two files waiting as chips in the message box, the files drawer with a preview on the right](docs/screenshot.png)
 
-- **Left** – chat sessions. **Middle** – the chat, with streaming replies.
-  **Right** – files: search, preview (image, video, audio, PDF, text), upload,
-  and "Attach to message", which puts the file's link and its vault path into
-  the message.
-- **Message box** – a paperclip (or a dropped or pasted file) attaches a file to the message as a chip; the message carries its path as `@<folder>/<name>` and the chip shows the name. With the box empty, a microphone records a voice message that goes as transcribed text with the recording's token.
+- **Left** – chats, grouped by day (today, the previous 7 days, earlier), with
+  the language switch and the site's sign-in corner and theme toggle at the
+  foot. **Middle** – the conversation in one centred column: your messages as
+  bubbles, the agent's answers streamed under its mark. **Right** – a files
+  drawer that folds away and stays as you left it in this browser: search,
+  preview, and "Add to message", which adds the file as a chip.
+- **Message box** – a rounded box under the column. A paperclip (or a dropped or pasted file) attaches a file to the message as a chip with its type; the message carries its path as `@<folder>/<name>` and the chip shows the name. With the box empty, a microphone records a voice message that goes as transcribed text with the recording's token.
 - **While the agent answers** – Stop ends only the display (the agent may finish in the background; the page says so); messages typed meanwhile wait in a per-chat queue kept in this browser and go one by one when the turn ends. Under an answer: a copy button and a small gear that lists the tools used.
 - **Files in answers** – `@name`, `@/opt/webchat-files/name`, `sandbox:/opt/webchat-files/…` and `MEDIA:/opt/webchat-files/…` become chips (pictures show inline); a path outside that folder is a muted chip.
 - One HTML file, plain JavaScript and CSS, no build step and no external
   scripts. You (or an agent) can edit it in place in the vault.
-- Light and dark, follows the site's theme toggle; one pane at a time on phones.
+- Light and dark, follows the site's theme toggle; on phones the chat fills
+  the screen, the chats slide in from the left and the files from the right.
 
 ## Files
 
@@ -184,7 +187,7 @@ Server-sent events the page uses; every other event is ignored:
 | Event | `data` fields read | What the page does |
 |---|---|---|
 | `assistant.delta` | `delta` | appends the text to the reply |
-| `tool.started` | `tool_name` | shows "tool: name" above the reply |
+| `tool.started` | `tool_name` | adds the tool's name to the gear's list under the reply |
 | `assistant.completed` | `content` | replaces the reply with the final text |
 | `error` | `message` | shows the error under the reply |
 
@@ -232,8 +235,8 @@ The message carries a file as `@<folder>/<name>` (the file
 folder of its own, so a name is never reused and an old link never shows another file); the agent shows a file by copying it into
 `/opt/webchat-files/out/` and linking `sandbox:/opt/webchat-files/out/name`.
 
-The sign-in button in the corner is trip2g's own
-(`defaultTemplate.UserSpaceScripts()`).
+The sign-in corner at the foot of the chat list is trip2g's own
+(`defaultTemplate.UserSpaceScripts()`); it also holds the theme toggle.
 
 ## Extend
 
