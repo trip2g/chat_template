@@ -13,17 +13,19 @@ markup, styles and a plain script, no build step. Edit it in place and sync.
 | Part | Look for |
 |---|---|
 | Colours, light and dark | the `:root` blocks at the top of `<style>` |
-| Three columns; on a phone the chat list and the files slide over the chat | `.app` grid and the `@media (max-width: 860px)` block |
+| Three columns, the files drawer; on a phone the chat list and the files slide over the chat | `.app` grid, `data-files`, and the `@media (max-width: 860px)` block |
+| Whether the files drawer is open, kept in this browser on a wide screen | `chooseFilesOpen`, `restoreDrawer` (`webchat_files_drawer`) |
+| The sign-in corner (and the theme toggle) | `.signin` at the foot of the chat list |
 | Russian and English texts | `TEXT` in the script; static labels carry `data-i18n` |
 | The agent's language | the `lang` attribute of `<html>`; the RU/EN switch overrides it and is kept in this browser (`webchat_lang`) |
 | Chats hidden from the list | `HIDDEN_SESSION_ID`, `HIDDEN_SESSION_SOURCES` |
 | The chat API prefix | `WEBCHAT_API_PREFIX` in the first `<script>` |
-| Chat list, messages, sending | the section "Chat API" in the script |
+| Chat list, its day groups, messages, sending | the section "Chat API" in the script – `loadSessions`, `sessionGroup`, `sessionLabel`, `send` |
 | Streaming reply | `readEvents` and the `handlers` table in `send` |
-| How a message is drawn (code, tables, links) | `renderMarkdown` / `renderInline` |
+| How a message is drawn (bubbles, code, tables, links) | `messageNode`, `renderMarkdown` / `renderInline` |
 | Recent files, search, preview | the section "Files" – `loadFiles`, `renderFiles`, `showPreview` |
 | Preview by file type | `showPreview` |
-| The text a file adds to a message | `attachmentText` |
+| Files waiting to be sent (chips with a type badge) | `addAttachment`, `renderChips`, `fileBadge` |
 | Upload to the proxy's cache | `storeFile` |
 | Rename a chat | `startRename`, `renameSession` |
 | Stop, the queue of messages typed while the agent answers | `deliver`, `enqueue`, `drainQueue` (queue kept in localStorage per chat) |
