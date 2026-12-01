@@ -108,6 +108,21 @@ test('#session=<id> opens that chat, and a hashchange follows', async () => {
   assert.equal(document.getElementById('chat-title').textContent, 'Latest')
 })
 
+test('a hash that is not a chat, such as the site menu opening, leaves the open chat alone', async () => {
+  const { window, document } = await mount({ hash: '#session=older' })
+  window.location.hash = '#!userspace=open'
+  await new Promise((r) => setTimeout(r, 200))
+  assert.equal(document.getElementById('chat-title').textContent, 'Older')
+  assert.equal(window.location.hash, '#!userspace=open')
+  assert.equal(document.querySelectorAll('#messages .error').length, 0)
+})
+
+test('an address whose hash is not a chat opens the latest chat', async () => {
+  const { window, document } = await mount({ hash: '#!userspace=open' })
+  assert.equal(window.location.hash, '#session=latest')
+  assert.equal(document.querySelectorAll('#messages .error').length, 0)
+})
+
 test('the chat part hides the chat list, the sessions part links into the chat frame', async () => {
   const chat = await mount({ part: 'chat' })
   assert.equal(chat.document.getElementById('app').dataset.part, 'chat')
