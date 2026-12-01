@@ -1381,7 +1381,14 @@
   function hashSession() {
     var raw = location.hash.slice(1)
     if (raw.indexOf('session=') === 0) raw = raw.slice('session='.length)
-    try { return decodeURIComponent(raw) || null } catch (e) { return null }
+    var id
+    try { id = decodeURIComponent(raw) } catch (e) { return null }
+    return SESSION_ID.test(id) ? id : null
+  }
+
+  function followHash() {
+    if (location.hash.length > 1 && !hashSession()) return
+    openFromHash()
   }
 
   function copyText(text) {
@@ -2054,7 +2061,7 @@
   $('messages').parentElement.addEventListener('scroll', followEnd)
   $('messages').addEventListener('load', function () { if (state.atEnd) scrollToEnd() }, true)
 
-  window.addEventListener('hashchange', openFromHash)
+  window.addEventListener('hashchange', followHash)
   window.addEventListener('message', followHost)
   if (PART === 'sessions' && hostWindow()) hostWindow().postMessage({ type: 'webchat-session-request' }, location.origin)
   applyLanguage()
