@@ -217,15 +217,48 @@ test('reading a picture cannot redirect the message or its image parts to a diff
   turns.forEach((turn) => turn.finish())
 })
 
+function microphone(window, getUserMedia) {
+  window.navigator.mediaDevices = { getUserMedia }
+  window.MediaRecorder = class extends window.EventTarget {
+    static isTypeSupported() { return true }
+    start() { this.mimeType = 'audio/webm' }
+    stop() { setImmediate(() => this.dispatchEvent(new window.Event('stop'))) }
+  }
+  const fetch = window.fetch
+  window.fetch = async (url, options) => url.endsWith('/api/transcribe') ? json({ text: 'speech' }) : fetch(url, options)
+}
+
+for (const phase of ['permission', 'recording']) {
+  test(`switching chats during microphone ${phase} closes the microphone without sending`, async (t) => {
+    let grant
+    let stops = 0
+    const stream = { getTracks: () => [{ stop() { stops++ } }] }
+    const { window, document, posts } = await mount({ setup(window) {
+      microphone(window, () => new Promise((resolve) => { grant = resolve }))
+    } })
+    t.after(() => window.close())
+    document.getElementById('mic').click()
+    if (phase === 'recording') {
+      grant(stream)
+      await settled()
+      assert.equal(document.getElementById('recorder').hidden, false)
+    }
+    await openChat(window, 'older')
+    if (phase === 'permission') grant(stream)
+    await settled()
+    assert.equal(stops, 1)
+    assert.equal(document.getElementById('recorder').hidden, true)
+    assert.equal(document.getElementById('composer').hidden, false)
+    await openChat(window, 'latest')
+    assert.equal(document.getElementById('mic').disabled, false)
+    assert.deepEqual(posts, [])
+  })
+}
+
 test('a late transcription goes to its recording chat and leaves the visible draft alone', async () => {
   let finish
   const { window, document } = await mount({ setup(window) {
-    window.navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [] }) }
-    window.MediaRecorder = class extends window.EventTarget {
-      static isTypeSupported() { return true }
-      start() { this.mimeType = 'audio/webm' }
-      stop() { this.dispatchEvent(new window.Event('stop')) }
-    }
+    microphone(window, async () => ({ getTracks: () => [] }))
     const fetch = window.fetch
     window.fetch = async (url, options) => {
       if (url.endsWith('/api/transcribe')) return options?.method === 'POST' ? new Promise((resolve) => { finish = resolve }) : json({})
@@ -303,6 +336,52 @@ test('a background turn drains only its own queue, once, without resetting the v
   assert.equal(turns.length, 4)
 })
 
+test('a background turn does not replay a message another tab already sent', async () => {
+  const { window } = await mount()
+  const turns = pendingTurns(window)
+  submit(window, 'A1')
+  submit(window, 'A2')
+  await openChat(window, 'older')
+  const other = await mount({ setup(tab) {
+    Object.defineProperty(tab, 'localStorage', { value: window.localStorage })
+  } })
+  assert.deepEqual(other.posts, [{ message: 'A2' }])
+  turns[0].finish()
+  await settled()
+  assert.deepEqual(turns.map((turn) => turn.message), ['A1'])
+})
+
+test('a queue still drains in memory when storage writes are denied', async () => {
+  const { window } = await mount()
+  window.Storage.prototype.setItem = () => { throw new Error('quota') }
+  const turns = pendingTurns(window)
+  submit(window, 'first')
+  submit(window, 'second')
+  await openChat(window, 'older')
+  turns[0].finish()
+  await settled()
+  assert.deepEqual(turns.map((turn) => turn.message), ['first', 'second'])
+  turns[1].finish()
+})
+
+test('a background reply cannot open a view or ask for the current chat’s frames', async () => {
+  const frames = [{ name: 'board', path: '/board' }]
+  const { window, host } = await mount({ framed: true })
+  const turns = pendingTurns(window)
+  submit(window, 'first')
+  submit(window, 'second')
+  const request = host.sent.find(({ data }) => data.type === 'webchat-view-state-request')
+  fromParent(window, host, { type: 'webchat-view-state', id: request.data.id, frames })
+  await openChat(window, 'older')
+  turns[0].delta('ok\n```view\n{"type":"open","target":"board","src":"/other"}\n```')
+  turns[0].finish()
+  await settled()
+  assert.equal(host.sent.filter(({ data }) => data.type === 'webchat-view').length, 0)
+  assert.equal(host.sent.filter(({ data }) => data.type === 'webchat-view-state-request').length, 1)
+  assert.equal(turns[1].message, 'second')
+  turns[1].finish()
+})
+
 test('returning to a live chat keeps its saved queue removable without replaying it', async () => {
   const { window, document } = await mount()
   const turns = pendingTurns(window)
@@ -341,6 +420,72 @@ test('with no chats yet the first message reaches the newly created chat', async
   assert.deepEqual(created, ['fresh'])
   assert.deepEqual(turns.map((turn) => [turn.id, turn.message]), [['fresh', 'first message']])
   turns[0].finish()
+})
+
+function pendingCreation(window) {
+  const fetch = window.fetch
+  const requests = []
+  window.fetch = (url, options) => url.endsWith('/api/sessions') && options?.method === 'POST'
+    ? new Promise((resolve) => requests.push(resolve)) : fetch(url, options)
+  return requests
+}
+
+test('a slow first send creates one chat and keeps edits made after Enter', async () => {
+  const { window, document } = await mount({ sessions: [] })
+  const requests = pendingCreation(window)
+  const turns = pendingTurns(window)
+  const input = document.getElementById('input')
+  type(window, 'first')
+  input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter' }))
+  input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter' }))
+  assert.equal(requests.length, 1)
+  type(window, 'next draft')
+  requests[0](json({ session: { id: 'fresh' } }))
+  await settled()
+  assert.deepEqual(turns.map((turn) => [turn.id, turn.message]), [['fresh', 'first']])
+  assert.equal(input.value, 'next draft')
+  turns[0].finish()
+})
+
+test('a new chat created in the background cannot take over the visible chat', async () => {
+  const { window, document } = await mount({ sessions: [] })
+  const requests = pendingCreation(window)
+  const turns = pendingTurns(window)
+  submit(window, 'first')
+  await openChat(window, 'older')
+  type(window, 'other draft')
+  requests[0](json({ session: { id: 'fresh' } }))
+  await settled()
+  assert.equal(window.location.hash, '#session=older')
+  assert.equal(document.getElementById('input').value, 'other draft')
+  assert.deepEqual(turns.map((turn) => [turn.id, turn.message]), [['fresh', 'first']])
+  await openChat(window, 'fresh')
+  assert.equal(document.getElementById('input').value, '')
+  assert.equal(document.querySelector('.user .body').textContent, 'first')
+  turns[0].finish()
+})
+
+test('opening the latest chat keeps text and an upload started before the list arrived', async () => {
+  let list, upload
+  const { window, document } = await mount({ setup(window) {
+    const fetch = window.fetch
+    window.fetch = (url, options) => {
+      if (url.includes('/api/sessions?') && !list) return new Promise((resolve) => { list = resolve })
+      if (url.endsWith('/api/files') && options?.method === 'POST') return new Promise((resolve) => { upload = resolve })
+      return fetch(url, options)
+    }
+  } })
+  type(window, 'early draft')
+  attach(window, 'notes.txt')
+  list(json({ data: SESSIONS }))
+  await settled()
+  assert.equal(window.location.hash, '#session=latest')
+  assert.equal(document.getElementById('input').value, 'early draft')
+  assert.equal(document.getElementById('send').disabled, true)
+  upload(json({ name: 'notes.txt' }))
+  await settled()
+  assert.equal(document.querySelector('#chips .chip-name').textContent, 'notes.txt')
+  assert.equal(document.getElementById('send').disabled, false)
 })
 
 test('the chat page opens the latest chat when the address names none', async () => {
