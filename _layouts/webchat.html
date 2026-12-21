@@ -596,7 +596,7 @@
     document.querySelectorAll('[data-i18n-placeholder]').forEach(function (node) { node.placeholder = t(node.dataset.i18nPlaceholder) })
     document.querySelectorAll('[data-i18n-label]').forEach(function (node) { node.setAttribute('aria-label', t(node.dataset.i18nLabel)) })
     document.querySelectorAll('[data-lang]').forEach(function (node) { node.setAttribute('aria-pressed', String(node.dataset.lang === lang)) })
-    if (!state.sessionId) $('chat-title').textContent = t('chat')
+    if (!activeChat.id) $('chat-title').textContent = t('chat')
     renderChips()
   }
 
@@ -605,7 +605,7 @@
     try { localStorage.setItem('webchat_lang', lang) } catch (e) {}
     applyLanguage()
     loadSessions()
-    if (!state.sessionId) loadMessages()
+    if (!activeChat.id) loadMessages()
     renderFiles()
   }
 
@@ -1172,12 +1172,35 @@
     return chatFetch(path, options).then(function (res) { return res.json() })
   }
 
-  var state = { sessionId: null, sending: false, uploading: 0, titles: {}, sources: {}, attached: [], queue: [], abort: null, list: [], shown: null, atEnd: false }
+  var state = { titles: {}, sources: {}, list: [], shown: null, atEnd: false }
+  var chats = new Map()
+  var activeChat = chatFor(null)
+
+  function chatFor(id) {
+    if (!chats.has(id)) chats.set(id, { id: id, draft: '', attached: [], uploading: 0, status: '', queue: [], abort: null, box: null })
+    return chats.get(id)
+  }
+
+  function releaseMessages(chat) {
+    if (chat !== activeChat && !chat.abort && !chat.uploading) chat.box = null
+  }
+
+  function selectChat(id) {
+    var previous = activeChat
+    previous.draft = $('input').value
+    activeChat = chatFor(id)
+    releaseMessages(previous)
+    $('input').value = activeChat.draft
+    renderChips()
+    growInput()
+    tellSession()
+    loadMessages()
+  }
 
   function tellSession() {
     var host = hostWindow()
-    if (!host || PART !== 'chat' || !state.sessionId) return
-    host.postMessage({ type: 'webchat-session', id: state.sessionId, busy: state.sending }, location.origin)
+    if (!host || PART !== 'chat' || !activeChat.id) return
+    host.postMessage({ type: 'webchat-session', id: activeChat.id, busy: Boolean(activeChat.abort) }, location.origin)
   }
 
   function hostWindow() {
@@ -1229,10 +1252,10 @@
 
   function updateChatNote() {
     var note = $('chat-note')
-    var telegram = state.sessionId && state.sources[state.sessionId] === 'telegram'
+    var telegram = activeChat.id && state.sources[activeChat.id] === 'telegram'
     note.hidden = !telegram
     note.textContent = telegram ? t('telegramNote') : ''
-    $('chat-title').classList.toggle('editable', Boolean(state.sessionId))
+    $('chat-title').classList.toggle('editable', Boolean(activeChat.id))
   }
 
   function renameSession(id, title) {
@@ -1257,7 +1280,7 @@
       if (!save || !value || value === state.titles[id]) return
       renameSession(id, value).then(function () {
         state.titles[id] = value
-        if (id === state.sessionId) $('chat-title').textContent = value
+        if (id === activeChat.id) $('chat-title').textContent = value
         return loadSessions()
       }).catch(function (err) { showChatError(err) })
     }
@@ -1307,7 +1330,7 @@
         }
         state.titles[s.id] = label
         state.sources[s.id] = s.source
-        if (s.id === state.sessionId) $('chat-title').textContent = label
+        if (s.id === activeChat.id) $('chat-title').textContent = label
         var current = PART === 'sessions' ? state.shown : null
         var answering = current && current.id === s.id && current.busy
         var status = answering ? el('span', { class: 'status' }, t('answering')) : s.ended_at ? el('span', { class: 'status ended' }, t('ended')) : null
@@ -1319,7 +1342,7 @@
           : el('button', { class: 'session', onclick: function () { location.hash = sessionHash(s.id); setTab('chat') } })
         opener.append(el('span', { class: 'title' }, s.source === 'telegram' ? el('span', { class: 'src', title: 'Telegram' }) : null, text),
           el('span', { class: 'muted' }, formatTime(when), status))
-        var active = PART === 'sessions' && hostWindow() ? Boolean(current && current.id === s.id) : s.id === state.sessionId
+        var active = PART === 'sessions' && hostWindow() ? Boolean(current && current.id === s.id) : s.id === activeChat.id
         var row = el('div', { class: 'session-row' + (active ? ' active' : '') }, opener, rename)
         list.append(row)
       })
@@ -1337,7 +1360,7 @@
     list.replaceChildren()
     state.list.forEach(function (s) {
       var label = sessionLabel(s)
-      var item = el('button', { type: 'button', class: s.id === state.sessionId ? 'current' : '', 'data-session': s.id },
+      var item = el('button', { type: 'button', class: s.id === activeChat.id ? 'current' : '', 'data-session': s.id },
         el('span', { class: 'text' }, label), el('span', { class: 'muted' }, formatTime(s.last_active || s.started_at)))
       item.addEventListener('click', function () {
         setSwitchOpen(false)
@@ -1428,28 +1451,36 @@
   }
 
   function loadMessages() {
-    var box = $('messages')
-    box.replaceChildren()
-    state.queue = []
+    var chat = activeChat
     updateChatNote()
-    if (!state.sessionId) {
-      $('chat-title').textContent = t('chat')
-      box.append(el('div', { class: 'muted' }, t('pickChat')))
-      return Promise.resolve()
+    $('chat-title').textContent = chat.id ? state.titles[chat.id] || chat.id : t('chat')
+    if (chat.box && chat.id) {
+      $('messages').replaceWith(chat.box)
+      scrollToEnd()
+      return
     }
-    $('chat-title').textContent = state.titles[state.sessionId] || state.sessionId
-    return chatJSON('/api/sessions/' + encodeURIComponent(state.sessionId) + '/messages').then(function (body) {
+    var box = $('messages').cloneNode(false)
+    $('messages').replaceWith(box)
+    chat.box = box
+    if (!chat.id) {
+      box.append(el('div', { class: 'muted' }, t('pickChat')))
+      return
+    }
+    chatJSON('/api/sessions/' + encodeURIComponent(chat.id) + '/messages').then(function (body) {
+      if (chat.box !== box) return
       signedIn()
+      var history = document.createDocumentFragment()
       body.data.forEach(function (m) {
         if (m.role !== 'user' && m.role !== 'assistant') return
         var text = contentText(m.content)
-        if (text.trim()) box.append(messageNode(m.role, text, true))
+        if (text.trim()) history.append(messageNode(m.role, text, true))
       })
-      restoreQueue()
-      scrollToEnd()
+      box.prepend(history)
+      if (!chat.queue.length) restoreQueue(chat)
+      if (chat === activeChat) scrollToEnd()
     }).catch(function (err) {
-      if (err.signIn && autoSignIn()) return
-      showChatError(err)
+      if (chat.box !== box || (err.signIn && autoSignIn())) return
+      box.append(errorNode(err))
     })
   }
 
@@ -1478,7 +1509,8 @@
       }
       location.hash = sessionHash(body.session.id)
       setTab('chat')
-      return loadSessions()
+      if (PART !== 'sessions') selectChat(body.session.id)
+      return body.session.id
     }).catch(function (err) { showChatError(err) })
   }
 
@@ -1510,53 +1542,42 @@
     return 'webchat_queue_' + id
   }
 
-  function writeQueue() {
+  function writeQueue(chat) {
     try {
-      var key = queueKey(state.sessionId)
-      if (state.queue.length) localStorage.setItem(key, JSON.stringify(state.queue.map(function (q) { return { id: q.id, text: q.text } })))
+      var key = queueKey(chat.id)
+      if (chat.queue.length) localStorage.setItem(key, JSON.stringify(chat.queue.map(function (q) { return { id: q.id, text: q.text } })))
       else localStorage.removeItem(key)
     } catch (e) {}
   }
 
-  function queuedNode(item) {
+  function enqueue(chat, item) {
     var node = messageNode('user', item.text)
     node.classList.add('queued')
     var remove = el('button', { type: 'button' }, t('unqueue'))
     remove.addEventListener('click', function () {
-      state.queue = state.queue.filter(function (q) { return q !== item })
+      chat.queue = chat.queue.filter(function (q) { return q !== item })
       node.remove()
-      writeQueue()
+      writeQueue(chat)
     })
     node.append(el('div', { class: 'queue-tag' }, t('queued'), remove))
     item.node = node
-    return node
+    chat.queue.push(item)
+    chat.box.append(node)
   }
 
-  function enqueue(text) {
-    var item = { id: Date.now() + '-' + state.queue.length, text: text, node: null }
-    state.queue.push(item)
-    $('messages').append(queuedNode(item))
-    writeQueue()
-    scrollToEnd()
-  }
-
-  function restoreQueue() {
+  function restoreQueue(chat) {
     var saved = []
-    try { saved = JSON.parse(localStorage.getItem(queueKey(state.sessionId)) || '[]') } catch (e) {}
-    saved.forEach(function (q) {
-      var item = { id: q.id, text: q.text, node: null }
-      state.queue.push(item)
-      $('messages').append(queuedNode(item))
-    })
-    drainQueue()
+    try { saved = JSON.parse(localStorage.getItem(queueKey(chat.id)) || '[]') } catch (e) {}
+    saved.forEach(function (q) { enqueue(chat, q) })
+    drainQueue(chat)
   }
 
-  function drainQueue() {
-    if (state.sending || !state.queue.length) return
-    var item = state.queue.shift()
-    writeQueue()
+  function drainQueue(chat) {
+    if (chat.abort || !chat.queue.length) return
+    var item = chat.queue.shift()
+    writeQueue(chat)
     item.node.remove()
-    deliver(item.text, null)
+    deliver(chat, item.text, [])
   }
 
   var IMAGE_PART_MAX_BYTES = 4 * 1024 * 1024
@@ -1580,32 +1601,46 @@
   }
 
   function send(text) {
-    var attached = state.attached
-    if (state.uploading || (!text.trim() && !attached.length)) return
-    if (!state.sessionId) {
-      newChat().then(function () { if (state.sessionId) send(text) })
-      return
-    }
+    var chat = activeChat
+    var attached = chat.attached
+    if (chat.uploading || (!text.trim() && !attached.length)) return
     var message = [text.trim()].concat(attached.map(function (a) { return '@' + a.name })).filter(Boolean).join('\n')
-    state.attached = []
-    renderChips()
-    $('input').value = ''
-    if (state.sending) {
-      enqueue(message)
-      updateComposer()
-      return
+    if (chat.id) {
+      chat.attached = []
+      $('input').value = ''
+      renderChips()
     }
-    imageParts(attached).then(function (parts) { deliver(message, parts) })
+    sendMessage(chat, message, attached)
   }
 
-  function deliver(message, parts) {
-    var sid = state.sessionId
-    state.sending = true
-    var controller = new AbortController()
-    state.abort = controller
-    updateComposer()
+  function sendMessage(chat, message, attached) {
+    if (!chat.id) {
+      newChat().then(function (id) {
+        if (!id) return
+        chat.draft = ''
+        chat.attached = []
+        deliver(chatFor(id), message, attached)
+      })
+      return
+    }
+    if (chat.abort) {
+      enqueue(chat, { id: Date.now() + '-' + chat.queue.length, text: message })
+      writeQueue(chat)
+      if (chat === activeChat) scrollToEnd()
+      return
+    }
+    deliver(chat, message, attached)
+  }
 
-    var box = $('messages')
+  function deliver(chat, message, attached) {
+    var controller = new AbortController()
+    chat.abort = controller
+    if (chat === activeChat) {
+      updateComposer()
+      tellSession()
+    }
+
+    var box = chat.box
     box.append(messageNode('user', message))
     var reply = messageNode('assistant', '')
     var body = reply.querySelector('.body')
@@ -1624,10 +1659,14 @@
     }
     showTools(true)
     box.append(reply)
-    scrollToEnd()
+    if (chat === activeChat) scrollToEnd()
 
     var answer = ''
-    function redraw(final) { reply.raw = withoutViews(answer); body.replaceChildren(renderMarkdown(answer, final === true)); scrollToEnd() }
+    function redraw(final) {
+      reply.raw = withoutViews(answer)
+      body.replaceChildren(renderMarkdown(answer, final === true))
+      if (chat === activeChat) scrollToEnd()
+    }
 
     // Event names are Hermes': assistant.delta, tool.started, assistant.completed,
     // run.completed, error, done. Anything else is ignored.
@@ -1638,14 +1677,12 @@
       'error': function (e) { reply.append(el('div', { class: 'error' }, e.message || 'error')) },
     }
 
-    var content = parts && parts.length ? [{ type: 'text', text: message }].concat(parts) : message
-
-    tellSession()
-    viewState().then(function (view) {
+    Promise.all([imageParts(attached), viewState()]).then(function ([parts, view]) {
+      var content = parts.length ? [{ type: 'text', text: message }].concat(parts) : message
       var payload = { message: content }
       if (view) payload.view = view.frames
       if (view && view.page) payload.view_page = view.page
-      return chatFetch('/api/sessions/' + encodeURIComponent(sid) + '/chat/stream', {
+      return chatFetch('/api/sessions/' + encodeURIComponent(chat.id) + '/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify(payload),
@@ -1659,14 +1696,16 @@
     }).finally(function () {
       if (answer) { redraw(true); postViews(answer) }
       showTools(false)
-      state.sending = false
-      state.abort = null
-      updateComposer()
-      tellSession()
+      chat.abort = null
+      if (chat === activeChat) {
+        updateComposer()
+        tellSession()
+      }
       var host = hostWindow()
       if (host) host.postMessage({ type: 'webchat-turn-done' }, location.origin)
       loadSessions()
-      if (state.sessionId === sid) drainQueue()
+      drainQueue(chat)
+      releaseMessages(chat)
     })
   }
 
@@ -1729,23 +1768,25 @@
   }
 
   function attachExisting(file) {
-    addAttachment(file)
+    addAttachment(activeChat, file)
     $('input').focus()
     if (narrow.matches) setFilesOpen(false)
     setTab('chat')
   }
 
-  function addAttachment(entry, file) {
-    if (!state.attached.some(function (a) { return a.name === entry.name })) state.attached.push({ name: entry.name, file: file || null })
+  function addAttachment(chat, entry, file) {
+    if (!chat.attached.some(function (a) { return a.name === entry.name })) chat.attached.push({ name: entry.name, file: file || null })
+    if (chat !== activeChat) return
     renderChips()
     growInput()
   }
 
   function renderChips() {
-    $('chips').replaceChildren.apply($('chips'), state.attached.map(function (a) {
+    var chat = activeChat
+    $('chips').replaceChildren.apply($('chips'), chat.attached.map(function (a) {
       var remove = el('button', { type: 'button', class: 'chip-remove', 'aria-label': t('removeFile', baseName(a.name)) }, '\u00D7')
       remove.addEventListener('click', function () {
-        state.attached = state.attached.filter(function (x) { return x !== a })
+        chat.attached = chat.attached.filter(function (x) { return x !== a })
         renderChips()
         growInput()
         $('input').focus()
@@ -1785,43 +1826,43 @@
   var VOICE_MARKER = '\uD83C\uDFA4 voice: '
   var voice = { available: false, recorder: null, stream: null, chunks: [], timer: null, startedAt: 0, send: false }
 
-  function composerStatus(text, isError) {
-    var status = $('composer-status')
-    status.textContent = text
-    status.className = 'composer-status' + (isError ? ' failed' : '')
-  }
-
-  function composerBusy(text) {
-    composerStatus(text)
-    $('composer-status').classList.add('busy')
+  function composerStatus(chat, text, isError) {
+    chat.status = text
+    chat.failed = isError
+    if (chat === activeChat) updateComposer()
   }
 
   // Send shows for a message with text; the microphone takes its place while
   // the box is empty, like Telegram.
   function updateComposer() {
-    var empty = !$('input').value.trim() && !state.attached.length
-    var busy = state.sending || state.uploading > 0
-    var stopShown = state.sending && empty
-    var micShown = voice.available && empty && !state.sending
+    var chat = activeChat
+    var empty = !$('input').value.trim() && !chat.attached.length
+    var stopShown = Boolean(chat.abort) && empty
+    var micShown = voice.available && empty && !chat.abort
+    $('composer-status').textContent = chat.status
+    $('composer-status').className = 'composer-status' + (chat.failed ? ' failed' : chat.status ? ' busy' : '')
     $('mic').hidden = !micShown
     $('stop').hidden = !stopShown
     $('send').hidden = micShown || stopShown
-    $('mic').disabled = busy
-    $('send').disabled = state.uploading > 0
-    $('attach-file').disabled = state.uploading > 0
+    $('mic').disabled = Boolean(chat.abort) || chat.uploading > 0
+    $('send').disabled = chat.uploading > 0
+    $('attach-file').disabled = chat.uploading > 0
   }
 
   function attachToComposer(file) {
-    state.uploading++
-    updateComposer()
-    var report = function (text, isError) { if (isError) composerStatus(text, true); else composerBusy(text) }
+    var chat = activeChat
+    chat.uploading++
+    var report = function (text, isError) { composerStatus(chat, text, isError) }
     return storeFile(file, report).then(function (entry) {
-      if (entry) { composerStatus(''); addAttachment(entry, file); loadFiles() }
+      if (entry) { composerStatus(chat, ''); addAttachment(chat, entry, file); loadFiles() }
       return entry
-    }).finally(function () {
-      state.uploading--
-      updateComposer()
-    })
+    }).finally(function () { finishUpload(chat) })
+  }
+
+  function finishUpload(chat) {
+    chat.uploading--
+    if (chat === activeChat) updateComposer()
+    releaseMessages(chat)
   }
 
   function voiceMimeType() {
@@ -1845,6 +1886,9 @@
   }
 
   function startRecording() {
+    var chat = activeChat
+    chat.uploading++
+    updateComposer()
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
       var recorder = new MediaRecorder(stream, { mimeType: voiceMimeType() })
       voice.recorder = recorder
@@ -1852,15 +1896,16 @@
       voice.chunks = []
       voice.send = false
       recorder.addEventListener('dataavailable', function (e) { if (e.data.size) voice.chunks.push(e.data) })
-      recorder.addEventListener('stop', finishRecording)
+      recorder.addEventListener('stop', function () { finishRecording(chat) })
       recorder.start()
       voice.startedAt = Date.now()
       voice.timer = setInterval(tickRecording, 250)
-      composerStatus('')
+      composerStatus(chat, '')
       tickRecording()
       showRecorder(true)
     }).catch(function () {
-      composerStatus(t('micDenied'), true)
+      composerStatus(chat, t('micDenied'), true)
+      finishUpload(chat)
     })
   }
 
@@ -1876,14 +1921,14 @@
     voice.recorder.stop()
   }
 
-  function finishRecording() {
+  function finishRecording(chat) {
     clearInterval(voice.timer)
     voice.stream.getTracks().forEach(function (track) { track.stop() })
     showRecorder(false)
-    if (!voice.send) return
+    if (!voice.send) return finishUpload(chat)
     var type = voice.recorder.mimeType.split(';')[0]
     var blob = new Blob(voice.chunks, { type: type })
-    sendVoice(blob, type.includes('ogg') ? 'ogg' : 'webm')
+    sendVoice(chat, blob, type.includes('ogg') ? 'ogg' : 'webm')
   }
 
   function transcribe(blob, fileName) {
@@ -1892,33 +1937,26 @@
     return chatJSON('/api/transcribe', { method: 'POST', body: form }).then(function (body) { return String(body.text || '').trim() })
   }
 
-  function sendVoice(blob, ext) {
+  function sendVoice(chat, blob, ext) {
     if (blob.size > MAX_UPLOAD_BYTES) {
-      composerStatus(t('voiceTooBig', formatSize(blob.size), formatSize(MAX_UPLOAD_BYTES)), true)
-      return
+      composerStatus(chat, t('voiceTooBig', formatSize(blob.size), formatSize(MAX_UPLOAD_BYTES)), true)
+      return finishUpload(chat)
     }
     var fileName = 'voice-' + new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '') + '.' + ext
     var file = new File([blob], fileName, { type: blob.type })
-    state.uploading++
-    updateComposer()
-    composerBusy(t('transcribing'))
-    var errorsOnly = function (text, isError) { if (isError) composerStatus(text, true) }
+    composerStatus(chat, t('transcribing'))
+    var errorsOnly = function (text, isError) { if (isError) composerStatus(chat, text, true) }
     Promise.all([
       transcribe(blob, fileName),
       storeFile(file, errorsOnly),
     ]).then(function ([text, entry]) {
-      if (!text) { composerStatus(t('voiceEmpty'), true); return null }
-      if (!$('composer-status').classList.contains('failed')) composerStatus('')
+      if (!text) return composerStatus(chat, t('voiceEmpty'), true)
+      if (!chat.failed) composerStatus(chat, '')
       if (entry) loadFiles()
-      return VOICE_MARKER + text + (entry ? '\n@' + entry.name : '')
+      sendMessage(chat, VOICE_MARKER + text + (entry ? '\n@' + entry.name : ''), [])
     }).catch(function (err) {
-      composerStatus(t('voiceFailed', err.message), true)
-      return null
-    }).then(function (message) {
-      state.uploading--
-      updateComposer()
-      if (message) send(message)
-    })
+      composerStatus(chat, t('voiceFailed', err.message), true)
+    }).finally(function () { finishUpload(chat) })
   }
 
   // ---------------------------------------------------------------------------
@@ -1970,26 +2008,19 @@
   }
 
   function openFromHash() {
-    state.sessionId = hashSession()
-    tellSession()
+    var id = hashSession()
     if (PART === 'sessions' || PART === 'files') {
+      activeChat = chatFor(id)
       if (PART === 'sessions') loadSessions()
       else setFilesOpen(true)
       return
     }
-    if (state.sessionId) {
-      loadMessages()
-      loadSessions()
-      return
-    }
+    if (id !== activeChat.id || !activeChat.box) selectChat(id)
     loadSessions().then(function (latest) {
-      if (latest && !state.sessionId) {
-        state.sessionId = latest
-        tellSession()
-        try { history.replaceState(null, '', sessionHash(latest)) } catch (e) {}
-        loadSessions()
-      }
-      loadMessages()
+      if (id || !latest || activeChat.id) return
+      selectChat(latest)
+      try { history.replaceState(null, '', sessionHash(latest)) } catch (e) {}
+      loadSessions()
     })
   }
 
@@ -1997,10 +2028,10 @@
   $('chat-menu').addEventListener('click', function (e) { e.stopPropagation(); setMenuOpen($('chat-menu-pop').hidden) })
   $('menu-rename').addEventListener('click', function () {
     setMenuOpen(false)
-    if (state.sessionId) startRename($('chat-title'), state.sessionId)
+    if (activeChat.id) startRename($('chat-title'), activeChat.id)
   })
-  $('chat-title').addEventListener('click', function () { if (state.sessionId) startRename($('chat-title'), state.sessionId) })
-  $('stop').addEventListener('click', function () { if (state.abort) state.abort.abort() })
+  $('chat-title').addEventListener('click', function () { if (activeChat.id) startRename($('chat-title'), activeChat.id) })
+  $('stop').addEventListener('click', function () { if (activeChat.abort) activeChat.abort.abort() })
   $('toggle-files').addEventListener('click', function () { chooseFilesOpen($('app').dataset.files !== 'open') })
   document.querySelectorAll('[data-close-files]').forEach(function (b) { b.addEventListener('click', function () { chooseFilesOpen(false) }) })
   document.addEventListener('click', function (e) {
@@ -2059,7 +2090,7 @@
   $('file-search').addEventListener('input', function (e) { files.search = e.target.value.trim(); renderFiles() })
 
   $('messages').parentElement.addEventListener('scroll', followEnd)
-  $('messages').addEventListener('load', function () { if (state.atEnd) scrollToEnd() }, true)
+  $('messages').parentElement.addEventListener('load', function () { if (state.atEnd) scrollToEnd() }, true)
 
   window.addEventListener('hashchange', followHash)
   window.addEventListener('message', followHost)

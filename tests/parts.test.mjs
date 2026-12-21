@@ -49,7 +49,7 @@ function fakeParent(window, frames, pageNote) {
 
 const SESSIONS = [{ id: 'latest', title: 'Latest', source: 'api_server' }, { id: 'older', title: 'Older', source: 'api_server' }]
 
-async function mount({ part = 'chat', hash = '', framed = false, frames = null, page: pageNote, reply = 'done', history = [], signedOut = false, sessions = SESSIONS } = {}) {
+async function mount({ part = 'chat', hash = '', framed = false, frames = null, page: pageNote, reply = 'done', history = [], signedOut = false, sessions = SESSIONS, setup } = {}) {
   const created = []
   const posts = []
   let host = null
@@ -83,6 +83,7 @@ async function mount({ part = 'chat', hash = '', framed = false, frames = null, 
         if (route.startsWith('/api/transcribe')) return json({}, 501)
         return json({}, 404)
       }
+      if (setup) setup(window)
     },
   })
   await new Promise((r) => setTimeout(r, 300))
@@ -94,6 +95,253 @@ async function send(window, text) {
   window.document.getElementById('composer').dispatchEvent(new window.Event('submit', { cancelable: true }))
   await new Promise((r) => setTimeout(r, 600))
 }
+
+const settled = () => new Promise((resolve) => setImmediate(resolve))
+
+async function openChat(window, id) {
+  await new Promise((resolve) => {
+    window.addEventListener('hashchange', resolve, { once: true })
+    window.location.hash = '#session=' + id
+  })
+  await settled()
+}
+
+function type(window, text) {
+  const input = window.document.getElementById('input')
+  input.value = text
+  input.dispatchEvent(new window.Event('input'))
+}
+
+function submit(window, text) {
+  type(window, text)
+  window.document.getElementById('composer').dispatchEvent(new window.Event('submit', { cancelable: true }))
+}
+
+function attach(window, name) {
+  const picker = window.document.getElementById('composer-file')
+  Object.defineProperty(picker, 'files', { value: [new window.File(['data'], name)] })
+  picker.dispatchEvent(new window.Event('change'))
+}
+
+function pendingTurns(window) {
+  const turns = []
+  const fetch = window.fetch
+  window.fetch = async (url, options) => {
+    const match = url.match(/\/sessions\/([^/]+)\/chat\/stream$/)
+    if (!match) return fetch(url, options)
+    const { signal } = options
+    const body = new ReadableStream({
+      start(controller) {
+        signal.addEventListener('abort', () => controller.error(signal.reason))
+        turns.push({
+          id: match[1], message: JSON.parse(options.body).message, signal,
+          delta(text) {
+            controller.enqueue(new TextEncoder().encode(`event: assistant.delta\ndata: ${JSON.stringify({ delta: text })}\n\n`))
+          },
+          finish() { controller.close() },
+        })
+      },
+    })
+    return { ...json({}), body }
+  }
+  return turns
+}
+
+test('switching chats restores each draft with its own attachments', async () => {
+  const { window, document, posts } = await mount({ part: 'all' })
+  const fetch = window.fetch
+  window.fetch = async (url, options) => options?.method === 'POST' && url.endsWith('/api/files') ? json({ name: 'report.pdf' }) : fetch(url, options)
+  type(window, 'draft A')
+  attach(window, 'report.pdf')
+  await settled()
+  assert.equal(document.querySelector('#chips .chip-name').textContent, 'report.pdf')
+  await openChat(window, 'older')
+  assert.equal(document.getElementById('input').value, '')
+  assert.equal(document.querySelector('#chips .chip'), null)
+  type(window, 'draft B')
+  await openChat(window, 'latest')
+  assert.equal(document.getElementById('input').value, 'draft A')
+  assert.equal(document.querySelector('#chips .chip-name').textContent, 'report.pdf')
+  document.getElementById('send').click()
+  await settled()
+  assert.deepEqual(posts, [{ message: 'draft A\n@report.pdf' }])
+  await openChat(window, 'older')
+  assert.equal(document.getElementById('input').value, 'draft B')
+  await openChat(window, 'latest')
+  assert.equal(document.getElementById('input').value, '')
+  assert.equal(document.querySelector('#chips .chip'), null)
+})
+
+test('a late upload only attaches to the chat where it started', async () => {
+  const { window, document } = await mount()
+  const fetch = window.fetch
+  let finish
+  window.fetch = (url, options) => url.endsWith('/api/files') && options?.method === 'POST' ? new Promise((resolve) => { finish = resolve }) : fetch(url, options)
+  attach(window, 'notes.txt')
+  assert.equal(document.getElementById('send').disabled, true)
+  await openChat(window, 'older')
+  assert.equal(document.getElementById('send').disabled, false)
+  assert.equal(document.getElementById('composer-status').textContent, '')
+  finish(json({ name: 'notes.txt' }))
+  await settled()
+  assert.equal(document.querySelector('#chips .chip'), null)
+  await openChat(window, 'latest')
+  assert.equal(document.querySelector('#chips .chip-name').textContent, 'notes.txt')
+  assert.equal(document.getElementById('send').disabled, false)
+})
+
+test('reading a picture cannot redirect the message or its image parts to a different chat', async () => {
+  const { window } = await mount()
+  const fetch = window.fetch
+  window.fetch = async (url, options) => options?.method === 'POST' && url.endsWith('/api/files') ? json({ name: 'photo.png' }) : fetch(url, options)
+  const turns = pendingTurns(window)
+  let finish
+  const url = 'data:image/png;base64,YWJj'
+  window.FileReader = class {
+    readAsDataURL() {
+      this.result = url
+      finish = () => this.onload()
+    }
+  }
+  attach(window, 'photo.png')
+  await settled()
+  submit(window, 'picture')
+  await openChat(window, 'older')
+  submit(window, 'other chat')
+  await settled()
+  finish()
+  await settled()
+  assert.deepEqual(turns.map((t) => t.id), ['older', 'latest'])
+  assert.equal(turns[0].message, 'other chat')
+  assert.deepEqual(turns[1].message, [{ type: 'text', text: 'picture\n@photo.png' }, { type: 'image_url', image_url: { url } }])
+  turns.forEach((turn) => turn.finish())
+})
+
+test('a late transcription goes to its recording chat and leaves the visible draft alone', async () => {
+  let finish
+  const { window, document } = await mount({ setup(window) {
+    window.navigator.mediaDevices = { getUserMedia: async () => ({ getTracks: () => [] }) }
+    window.MediaRecorder = class extends window.EventTarget {
+      static isTypeSupported() { return true }
+      start() { this.mimeType = 'audio/webm' }
+      stop() { this.dispatchEvent(new window.Event('stop')) }
+    }
+    const fetch = window.fetch
+    window.fetch = async (url, options) => {
+      if (url.endsWith('/api/transcribe')) return options?.method === 'POST' ? new Promise((resolve) => { finish = resolve }) : json({})
+      if (url.endsWith('/api/files') && options?.method === 'POST') return json({ name: 'clip.webm' })
+      return fetch(url, options)
+    }
+  } })
+  const turns = pendingTurns(window)
+  document.getElementById('mic').click()
+  await settled()
+  document.getElementById('rec-send').click()
+  await openChat(window, 'older')
+  type(window, 'keep this')
+  finish(json({ text: 'spoken' }))
+  await settled()
+  assert.equal(turns[0].id, 'latest')
+  assert.match(turns[0].message, /spoken\n@clip.webm$/)
+  assert.equal(document.getElementById('input').value, 'keep this')
+  assert.equal(document.querySelector('#messages .msg'), null)
+  turns[0].finish()
+})
+
+test('two chats stream concurrently, stop only affects the visible chat', async () => {
+  const { window, document } = await mount()
+  const turns = pendingTurns(window)
+  submit(window, 'first')
+  await openChat(window, 'older')
+  submit(window, 'second')
+  await settled()
+  assert.deepEqual(turns.map((t) => t.id), ['latest', 'older'])
+  turns[0].delta('answer A')
+  turns[1].delta('answer B')
+  await settled()
+  assert.equal(document.querySelector('#messages .assistant .body').textContent, 'answer B')
+  document.getElementById('stop').click()
+  await settled()
+  assert.equal(turns[1].signal.aborted, true)
+  assert.equal(turns[0].signal.aborted, false)
+  assert.ok(document.querySelector('#messages .note'))
+  await openChat(window, 'latest')
+  assert.equal(document.getElementById('stop').hidden, false)
+  assert.equal(document.querySelector('#messages .assistant .body').textContent, 'answer A')
+  turns[0].delta(' continues')
+  turns[0].finish()
+  await settled()
+  assert.equal(document.querySelector('#messages .assistant .body').textContent, 'answer A continues')
+  assert.equal(document.getElementById('stop').hidden, true)
+})
+
+test('a background turn drains only its own queue, once, without resetting the visible chat', async () => {
+  const { window, document } = await mount()
+  const turns = pendingTurns(window)
+  submit(window, 'A1')
+  await settled()
+  submit(window, 'A2')
+  await openChat(window, 'older')
+  submit(window, 'B1')
+  submit(window, 'B2')
+  await settled()
+  turns[0].finish()
+  await settled()
+  assert.deepEqual(turns.map((t) => [t.id, t.message]), [['latest', 'A1'], ['older', 'B1'], ['latest', 'A2']])
+  assert.equal(window.localStorage.getItem('webchat_queue_latest'), null)
+  assert.equal(document.querySelector('#messages .queued .body').textContent, 'B2')
+  assert.equal(document.getElementById('stop').hidden, false)
+  await openChat(window, 'latest')
+  assert.equal(document.querySelector('#messages .queued'), null)
+  turns[1].finish()
+  await settled()
+  assert.equal(turns[3].id, 'older')
+  assert.equal(turns[3].message, 'B2')
+  turns[2].finish()
+  turns[3].finish()
+  await settled()
+  assert.equal(turns.length, 4)
+})
+
+test('returning to a live chat keeps its saved queue removable without replaying it', async () => {
+  const { window, document } = await mount()
+  const turns = pendingTurns(window)
+  window.localStorage.setItem('webchat_queue_older', JSON.stringify([{ id: '1', text: 'first' }, { id: '2', text: 'second' }]))
+  await openChat(window, 'older')
+  await openChat(window, 'latest')
+  await openChat(window, 'older')
+  assert.deepEqual(turns.map((turn) => turn.message), ['first'])
+  assert.equal(document.querySelectorAll('#messages .queued').length, 1)
+  document.querySelector('#messages .queued button').click()
+  assert.equal(window.localStorage.getItem('webchat_queue_older'), null)
+  turns[0].finish()
+  await settled()
+  assert.equal(turns.length, 1)
+  assert.equal(document.querySelector('#messages .queued'), null)
+})
+
+test('a late history response cannot append to a different chat', async () => {
+  const { window, document } = await mount()
+  const fetch = window.fetch
+  let finish
+  window.fetch = (url, options) => url.endsWith('/older/messages') ? new Promise((resolve) => { finish = resolve }) : fetch(url, options)
+  await openChat(window, 'older')
+  await openChat(window, 'latest')
+  finish(json({ data: [{ role: 'assistant', content: 'other history' }] }))
+  await settled()
+  assert.equal(document.querySelector('#messages .msg'), null)
+})
+
+test('with no chats yet the first message reaches the newly created chat', async () => {
+  const { window, created } = await mount({ sessions: [] })
+  const turns = pendingTurns(window)
+  submit(window, 'first message')
+  await new Promise((resolve) => window.addEventListener('hashchange', resolve, { once: true }))
+  await settled()
+  assert.deepEqual(created, ['fresh'])
+  assert.deepEqual(turns.map((turn) => [turn.id, turn.message]), [['fresh', 'first message']])
+  turns[0].finish()
+})
 
 test('the chat page opens the latest chat when the address names none', async () => {
   const { window } = await mount()
